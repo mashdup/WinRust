@@ -11,6 +11,10 @@
 //!   New chat / Retry sit under the conversation. Win+C toggles the window.
 //! - Size and place: %APPDATA%\WinRust\agent-window.txt. pi path: %APPDATA%\WinRust\agent-pi.txt,
 //!   else pi.exe next to agent.exe, else PATH.
+//! - v3: the previous session is resumed on launch (pi --continue + get_messages) and shown;
+//!   opt out with %APPDATA%\WinRust\agent-no-resume.txt. Drag to select text (double-click a word,
+//!   Ctrl+C / right-click Copy), PgUp/PgDn/Home/End scroll, Esc clears the selection. The title bar
+//!   shows model and context usage from get_state; the window has a painted, borderless frame.
 
 #![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -35,7 +39,7 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON, SetWindowTheme, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, RegisterHotKey, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, MOD_WIN, VK_CONTROL, VK_RETURN, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, MOD_WIN, VK_CONTROL, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use winrust_common::style::{self as st, mix, pal, rgb};
@@ -47,6 +51,8 @@ const K_TOOL_START: usize = 4;
 const K_TOOL_END: usize = 5;
 const K_DONE: usize = 6;
 const K_ERROR: usize = 7;
+const K_HISTORY: usize = 8;
+const K_STATE: usize = 9;
 
 const HOTKEY_ID: i32 = 1;
 const TITLE_H: i32 = 34;
@@ -77,15 +83,51 @@ enum Role { You, Agent, Tool, Error }
 
 struct Block { role: Role, text: String, id: String }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SelPos { block: usize, ch: usize } // ch is a char boundary within the block's text
+
 struct Chat {
     blocks: Vec<Block>,
     streaming: bool,
     scroll: i32,
     stick: bool, // follow the end while new text streams in
     width: i32,  // conversation width at the last layout, for scroll clamping between paints
+    sel_anchor: Option<SelPos>,
+    sel_focus: Option<SelPos>,
+    dragging: bool,
+    geom: Vec<BlockGeom>, // geometry of the last paint, for hit-testing the selection
 }
 
-static CHAT: Mutex<Chat> = Mutex::new(Chat { blocks: Vec::new(), streaming: false, scroll: 0, stick: true, width: 0 });
+static CHAT: Mutex<Chat> = Mutex::new(Chat {
+    blocks: Vec::new(), streaming: false, scroll: 0, stick: true, width: 0,
+    sel_anchor: None, sel_focus: None, dragging: false, geom: Vec::new(),
+});
+
+// model / context window readout for the title bar, filled from pi's get_state
+static STATUS: Mutex<(String, u64, u64)> = Mutex::new((String::new(), 0, 0));
+
+fn sel_range(chat: &Chat) -> Option<(SelPos, SelPos)> {
+    let (a, b) = (chat.sel_anchor?, chat.sel_focus?);
+    let (lo, hi) = if (a.block, a.ch) <= (b.block, b.ch) { (a, b) } else { (b, a) };
+    if lo == hi { return None; }
+    Some((lo, hi))
+}
+
+fn selection_text(chat: &Chat) -> String {
+    let Some((lo, hi)) = sel_range(chat) else { return String::new(); };
+    let mut out = String::new();
+    for bi in lo.block..=hi.block {
+        let Some(b) = chat.blocks.get(bi) else { continue; };
+        let chars: Vec<char> = b.text.chars().collect();
+        let s = if bi == lo.block { lo.ch.min(chars.len()) } else { 0 };
+        let e = if bi == hi.block { hi.ch.min(chars.len()) } else { chars.len() };
+        if s < e {
+            if !out.is_empty() { out.push_str("\n\n"); }
+            out.extend(&chars[s..e]);
+        }
+    }
+    out
+}
 
 fn appdata() -> PathBuf {
     std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."))
@@ -150,9 +192,14 @@ fn start_pi() {
     // --no-extensions: the user's ~/.pi/agent settings may hold TS-pi extensions the Rust pi cannot load
     cmd.arg("--mode").arg("rpc").arg("--no-extensions");
     // --yolo: tools (bash, edit, ...) run without the interactive approval picker this window does not provide.
-    // Create %APPDATA%\WinRustgent-safe.txt to leave approvals on (tools will be refused in RPC mode).
+    // Create %APPDATA%\WinRust\agent-safe.txt to leave approvals on (tools will be refused in RPC mode).
     if appdata().join("WinRust").join("agent-safe.txt").exists() == false {
         cmd.arg("--yolo");
+    }
+    // resume the previous session on launch and show its messages; opt out with %APPDATA%\WinRust\agent-no-resume.txt
+    let selftest = std::env::var_os("WINRUST_AGENT_SELFTEST").is_some();
+    if !selftest && appdata().join("WinRust").join("agent-no-resume.txt").exists() == false {
+        cmd.arg("--continue");
     }
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
     // no console window flashes when pi is spawned from this GUI process (pi itself may run npm etc.)
@@ -197,8 +244,20 @@ fn start_pi() {
                 "tool_execution_end" => {
                     let id = v.get("toolCallId").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let err = v.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
-                    let text = truncate(&result_text(v.get("result").unwrap_or(&serde_json::Value::Null)), 600);
+                    let text = truncate(&result_text(v.get("result").unwrap_or(&serde_json::Value::Null)), 1500);
                     post_event(K_TOOL_END, format!("{id}{SEP}{err}{SEP}{text}"));
+                }
+                "response" => {
+                    let ok = v.get("success").and_then(|x| x.as_bool()).unwrap_or(false);
+                    match v.get("command").and_then(|x| x.as_str()) {
+                        Some("get_state") if ok => {
+                            if let Some(d) = v.get("data") { post_event(K_STATE, d.to_string()); }
+                        }
+                        Some("get_messages") if ok => {
+                            if let Some(d) = v.get("data") { post_event(K_HISTORY, d.to_string()); }
+                        }
+                        _ => {}
+                    }
                 }
                 "agent_end" => post_event(K_DONE, String::new()),
                 "error" => {
@@ -212,6 +271,9 @@ fn start_pi() {
         post_event(K_ERROR, t!("процесс pi остановлен", "pi stopped").to_string());
         let _ = child.wait();
     });
+    // ask for the model/context readout and the restored transcript
+    send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
+    send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_messages" }).to_string());
 }
 
 fn send_frame(frame: String) {
@@ -285,6 +347,11 @@ unsafe fn apply_theme(hwnd: HWND) {
     if oldg != 0 { DeleteObject(oldg as HGDIOBJ); }
     let corner: i32 = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd, 33, (&corner as *const i32).cast(), 4);
+    // no DWM border: a borderless window still gets a 1px frame line from the system otherwise
+    let no_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
+    DwmSetWindowAttribute(hwnd, 34, (&no_border as *const u32).cast(), 4);
+    // make the frame changes apply immediately instead of on the next resize
+    SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     let old_brush = BRUSH_INPUT.swap(CreateSolidBrush(mix(pal().bg, pal().text, 0.07)) as isize, Relaxed);
     if old_brush != 0 { DeleteObject(old_brush as HGDIOBJ); }
     let input = GetDlgItem(hwnd, ID_INPUT);
@@ -298,29 +365,145 @@ unsafe fn apply_theme(hwnd: HWND) {
 
 // ---------- painting the conversation ----------
 
-unsafe fn measure_text(dc: HDC, font: HFONT, text: &str, width: i32) -> i32 {
-    if text.is_empty() { return 0; }
-    let old = SelectObject(dc, font as HGDIOBJ);
-    let mut rc = RECT { left: 0, top: 0, right: width.max(10), bottom: 0 };
-    let w = wide(text);
-    DrawTextW(dc, w.as_ptr(), -1, &mut rc, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL);
-    SelectObject(dc, old);
-    (rc.bottom - rc.top).max(0)
+const HEAD_GAP: i32 = 14; // between blocks
+const LABEL_H: i32 = 16;
+
+#[derive(Clone)]
+struct WrappedLine { text: String, start: usize, end: usize, xs: Vec<i32> }
+
+#[derive(Clone)]
+struct LineGeom { x: i32, y: i32, h: i32, start: usize, end: usize, ws: Vec<i32> }
+
+struct BlockGeom { top: i32, bottom: i32, label_h: i32, lines: Vec<LineGeom> }
+
+struct BlockPrep { label: Option<String>, label_color: u32, is_tool: bool, color: u32, label_h: i32, line_h: i32, lines: Vec<WrappedLine>, height: i32 }
+
+fn fmt_tokens(n: u64) -> String {
+    if n >= 1_000_000 { format!("{:.2}M", n as f64 / 1_000_000.0) }
+    else if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) }
+    else { format!("{n}") }
 }
 
-unsafe fn draw_text(dc: HDC, font: HFONT, color: u32, text: &str, x: i32, y: i32, width: i32, height: i32) {
+// word-wrap with GDI metrics; returns lines + per-character prefix widths for selection/hit-testing
+unsafe fn wrap_lines(dc: HDC, font: HFONT, text: &str, max_w: i32) -> (Vec<WrappedLine>, i32) {
+    let old = SelectObject(dc, font as HGDIOBJ);
+    let mut tm: TEXTMETRICW = std::mem::zeroed();
+    GetTextMetricsW(dc, &mut tm);
+    let line_h = (tm.tmHeight + tm.tmExternalLeading).max(1);
+    let chars: Vec<char> = text.chars().collect();
+    let mut lines: Vec<WrappedLine> = Vec::new();
+    let mut p_start = 0usize;
+    loop {
+        let p_end = chars[p_start..].iter().position(|&c| c == '\n').map(|i| p_start + i).unwrap_or(chars.len());
+        let mut i = p_start;
+        if i == p_end {
+            lines.push(WrappedLine { text: String::new(), start: p_start, end: p_end, xs: vec![0] });
+        }
+        while i < p_end {
+            let rest: String = chars[i..p_end].iter().collect();
+            let u: Vec<u16> = rest.encode_utf16().collect();
+            let mut fit = 0i32;
+            let mut sz: SIZE = std::mem::zeroed();
+            GetTextExtentExPointW(dc, u.as_ptr(), u.len() as i32, max_w.max(10), &mut fit, null_mut(), &mut sz);
+            let fit_u16 = fit.max(0) as usize;
+            let mut u16c = 0usize;
+            let mut chc = 0usize;
+            for &c in &chars[i..p_end] {
+                let l = c.len_utf16();
+                if u16c + l > fit_u16 { break; }
+                u16c += l;
+                chc += 1;
+            }
+            let remaining = p_end - i;
+            let take_end = if chc >= remaining {
+                p_end
+            } else if chc == 0 {
+                i + 1
+            } else {
+                let mut brk = None;
+                for k in (1..=chc).rev() {
+                    let c = chars[i + k - 1];
+                    if c == ' ' || c == '\t' { brk = Some(i + k); break; }
+                }
+                brk.unwrap_or(i + chc)
+            };
+            let line_str: String = chars[i..take_end].iter().collect();
+            let lu: Vec<u16> = line_str.encode_utf16().collect();
+            let mut dx = vec![0i32; lu.len()];
+            let mut fit2 = 0i32;
+            let mut sz2: SIZE = std::mem::zeroed();
+            GetTextExtentExPointW(dc, lu.as_ptr(), lu.len() as i32, i32::MAX / 2, &mut fit2, dx.as_mut_ptr(), &mut sz2);
+            let mut xs: Vec<i32> = Vec::with_capacity(line_str.chars().count() + 1);
+            xs.push(0);
+            let mut uidx = 0usize;
+            for c in line_str.chars() {
+                uidx += c.len_utf16();
+                let w = if uidx >= 1 && uidx <= dx.len() { dx[uidx - 1] } else { *xs.last().unwrap() };
+                xs.push(w);
+            }
+            lines.push(WrappedLine { text: line_str, start: i, end: take_end, xs });
+            i = take_end;
+            while i < p_end && chars[i] == ' ' { i += 1; }
+        }
+        if p_end >= chars.len() { break; }
+        p_start = p_end + 1;
+        if p_start >= chars.len() { break; }
+    }
+    SelectObject(dc, old);
+    (lines, line_h)
+}
+
+unsafe fn draw_label(dc: HDC, font: HFONT, color: u32, text: &str, x: i32, y: i32, width: i32, height: i32) {
     if text.is_empty() { return; }
     let old = SelectObject(dc, font as HGDIOBJ);
     SetTextColor(dc, color);
     SetBkMode(dc, TRANSPARENT as i32);
     let mut rc = RECT { left: x, top: y, right: x + width, bottom: y + height };
     let w = wide(text);
-    DrawTextW(dc, w.as_ptr(), -1, &mut rc, DT_WORDBREAK | DT_NOPREFIX | DT_EDITCONTROL | DT_NOCLIP);
+    DrawTextW(dc, w.as_ptr(), -1, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(dc, old);
 }
 
-const HEAD_GAP: i32 = 14; // between blocks
-const LABEL_H: i32 = 16;
+unsafe fn draw_line(dc: HDC, font: HFONT, color: u32, text: &str, x: i32, y: i32) {
+    if text.is_empty() { return; }
+    let old = SelectObject(dc, font as HGDIOBJ);
+    SetTextColor(dc, color);
+    SetBkMode(dc, TRANSPARENT as i32);
+    let w: Vec<u16> = text.encode_utf16().collect();
+    TextOutW(dc, x, y, w.as_ptr(), w.len() as i32);
+    SelectObject(dc, old);
+}
+
+fn hit_test(chat: &Chat, pt: POINT) -> Option<SelPos> {
+    if chat.blocks.is_empty() || chat.geom.is_empty() { return None; }
+    let last_i = chat.geom.len() - 1;
+    let end_of = |bi: usize| chat.blocks.get(bi).map(|b| b.text.chars().count()).unwrap_or(0);
+    for (bi, g) in chat.geom.iter().enumerate() {
+        let is_last = bi == last_i;
+        if pt.y < g.bottom || is_last {
+            if pt.y <= g.top { return Some(SelPos { block: bi, ch: 0 }); }
+            if pt.y >= g.bottom { return Some(SelPos { block: bi, ch: end_of(bi) }); }
+            if pt.y < g.top + g.label_h { return Some(SelPos { block: bi, ch: 0 }); }
+            for l in &g.lines {
+                if pt.y < l.y + l.h {
+                    let rel = (pt.x - l.x).max(0);
+                    let len = l.end.saturating_sub(l.start);
+                    let mut k = 0usize;
+                    while k < len && k + 1 < l.ws.len() && l.ws[k + 1] <= rel { k += 1; }
+                    if k < len && k + 1 < l.ws.len() && l.ws[k + 1] > l.ws[k] {
+                        let dl = rel - l.ws[k];
+                        let dr = l.ws[k + 1] - rel;
+                        if dr < dl { k += 1; }
+                    }
+                    if k > len { k = len; }
+                    return Some(SelPos { block: bi, ch: l.start + k });
+                }
+            }
+            return Some(SelPos { block: bi, ch: end_of(bi) });
+        }
+    }
+    Some(SelPos { block: last_i, ch: end_of(last_i) })
+}
 
 unsafe fn paint_window(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -339,7 +522,7 @@ unsafe fn paint_window(hwnd: HWND) {
     FillRect(mem, &cr, bg_brush);
     DeleteObject(bg_brush as HGDIOBJ);
 
-    // title bar: a slightly lifted strip, a hairline under it and the window title
+    // title bar: a slightly lifted strip, a hairline under it, the title and a model/context readout
     let tb = CreateSolidBrush(mix(p.bg, p.text, 0.035));
     let tr = RECT { left: 0, top: 0, right: cw, bottom: TITLE_H };
     FillRect(mem, &tr, tb);
@@ -349,73 +532,126 @@ unsafe fn paint_window(hwnd: HWND) {
     FillRect(mem, &hr, hl);
     DeleteObject(hl as HGDIOBJ);
     {
-        let mut tbuf = vec![0u16; 256];
-        let n = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
-        let title = String::from_utf16_lossy(&tbuf[..n.max(0) as usize]);
-        let oldf = SelectObject(mem, font_handle(&FONT_UI) as HGDIOBJ);
+        let ui = font_handle(&FONT_UI);
+        let small = font_handle(&FONT_SMALL);
+        let (st_model, st_ctx, st_win) = STATUS.lock().unwrap().clone();
+        let mut right_limit = cw - 3 * 44 - 10;
+        let mut status = String::new();
+        if st_ctx > 0 || st_win > 0 { status = format!("{} / {}", fmt_tokens(st_ctx), fmt_tokens(st_win)); }
+        if !st_model.is_empty() {
+            if !status.is_empty() { status.push_str(" · "); }
+            status.push_str(&st_model);
+        }
+        let max_status = (right_limit - 14 - 120).max(0); // keep room for the title
+        if !status.is_empty() && max_status > 40 {
+            let oldf = SelectObject(mem, small as HGDIOBJ);
+            SetTextColor(mem, p.dim);
+            SetBkMode(mem, TRANSPARENT as i32);
+            let su: Vec<u16> = status.encode_utf16().collect();
+            let mut sz: SIZE = std::mem::zeroed();
+            GetTextExtentPoint32W(mem, su.as_ptr(), su.len() as i32, &mut sz);
+            let sw = sz.cx.min(max_status);
+            let mut src = RECT { left: right_limit - sw - 4, top: 0, right: right_limit, bottom: TITLE_H };
+            DrawTextW(mem, su.as_ptr(), su.len() as i32, &mut src, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            right_limit -= sw + 14;
+            SelectObject(mem, oldf);
+        }
+        let oldf = SelectObject(mem, ui as HGDIOBJ);
         SetTextColor(mem, p.text);
         SetBkMode(mem, TRANSPARENT as i32);
-        let tw = wide(&title);
-        let mut trc = RECT { left: 14, top: 0, right: cw - 140, bottom: TITLE_H };
-        DrawTextW(mem, tw.as_ptr(), -1, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        let mut tbuf = vec![0u16; 256];
+        let n = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32).max(0) as usize;
+        let mut trc = RECT { left: 14, top: 0, right: right_limit, bottom: TITLE_H };
+        DrawTextW(mem, tbuf.as_ptr(), n as i32, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         SelectObject(mem, oldf);
     }
 
     let ui = font_handle(&FONT_UI);
     let small = font_handle(&FONT_SMALL);
     let pad_in = 14;
-    let text_w = (lay.conv.right - lay.conv.left - 2 * pad_in).max(60);
+    let text_w = (lay.conv.right - lay.conv.left - 2 * pad_in - 10).max(60);
 
     let mut chat = CHAT.lock().unwrap();
     chat.width = text_w;
 
-    // pass 1: total height
-    let mut total = pad_in;
-    {
-        let block_gap = HEAD_GAP;
-        for b in &chat.blocks {
-            let body_h = if b.role == Role::Tool {
-                measure_text(mem, small, &b.text, text_w)
-            } else {
-                LABEL_H + measure_text(mem, ui, &b.text, text_w)
-            };
-            total += body_h + block_gap;
-        }
-        total += pad_in;
+    // one wrapping pass per block: heights, highlight spans and hit-testing all share this layout
+    let mut preps: Vec<BlockPrep> = Vec::with_capacity(chat.blocks.len());
+    for b in &chat.blocks {
+        let (label, label_color, is_tool, color) = match b.role {
+            Role::You => (Some(t!("Вы", "You", ja: "あなた", pt: "Você", zh: "你").to_string()), p.accent, false, p.text),
+            Role::Agent => (Some(t!("Агент", "Agent", ja: "エージェント", pt: "Agente", zh: "助手").to_string()), p.accent, false, p.text),
+            Role::Tool => (None, p.dim, true, p.dim),
+            Role::Error => (Some("!".to_string()), rgb(255, 99, 88), false, rgb(255, 120, 110)),
+        };
+        let (lines, line_h) = wrap_lines(mem, if is_tool { small } else { ui }, &b.text, text_w);
+        let label_h = if is_tool { 0 } else { LABEL_H };
+        let height = label_h + lines.len() as i32 * line_h;
+        preps.push(BlockPrep { label, label_color, is_tool, color, label_h, line_h, lines, height });
     }
+    let total = pad_in + preps.iter().map(|b| b.height + HEAD_GAP).sum::<i32>() + pad_in;
     let view_h = lay.conv.bottom - lay.conv.top;
     let max_scroll = (total - view_h).max(0);
     if chat.stick { chat.scroll = max_scroll; }
     chat.scroll = chat.scroll.clamp(0, max_scroll);
     if chat.scroll >= max_scroll { chat.stick = true; }
+    let scroll = chat.scroll;
+    let sel = sel_range(&chat);
 
-    // clip to the conversation area
     let saved_dc = SaveDC(mem);
     let rgn = CreateRectRgn(lay.conv.left, lay.conv.top, lay.conv.right, lay.conv.bottom);
     SelectClipRgn(mem, rgn);
+    let hl_brush = CreateSolidBrush(mix(p.bg, p.accent, 0.32));
 
-    let mut y = lay.conv.top + pad_in - chat.scroll;
-    for b in &chat.blocks {
-        let (label, label_color, body_font, body_color, body_h) = match b.role {
-            Role::You => (t!("Вы", "You", ja: "あなた", pt: "Você", zh: "你"), p.accent, ui, p.text, LABEL_H + measure_text(mem, ui, &b.text, text_w)),
-            Role::Agent => (t!("Агент", "Agent", ja: "エージェント", pt: "Agente", zh: "助手"), p.accent, ui, p.text, LABEL_H + measure_text(mem, ui, &b.text, text_w)),
-            Role::Tool => ("", p.dim, small, p.dim, measure_text(mem, small, &b.text, text_w)),
-            Role::Error => ("!", rgb(255, 99, 88), ui, rgb(255, 120, 110), LABEL_H + measure_text(mem, ui, &b.text, text_w)),
-        };
-        let block_h = body_h;
-        if y + block_h > lay.conv.top && y < lay.conv.bottom {
-            let mut by = y;
-            if b.role != Role::Tool {
-                draw_text(mem, small, label_color, label, lay.conv.left + pad_in, by, text_w, LABEL_H);
-                by += LABEL_H;
+    let mut geom: Vec<BlockGeom> = Vec::with_capacity(preps.len());
+    let mut y = lay.conv.top + pad_in - scroll;
+    for (bi, prep) in preps.iter().enumerate() {
+        let top = y;
+        let mut bgeom = BlockGeom { top, bottom: top + prep.height, label_h: prep.label_h, lines: Vec::new() };
+        let visible = top + prep.height > lay.conv.top && top < lay.conv.bottom;
+        if visible {
+            if let Some(lbl) = &prep.label {
+                draw_label(mem, small, prep.label_color, lbl, lay.conv.left + pad_in, top, text_w, prep.label_h);
             }
-            let bh = (body_h - if b.role == Role::Tool { 0 } else { LABEL_H }).max(0);
-            draw_text(mem, body_font, body_color, &b.text, lay.conv.left + pad_in, by, text_w, bh);
         }
-        y += block_h + HEAD_GAP;
+        let lx = lay.conv.left + pad_in;
+        let mut ly = top + prep.label_h;
+        for ln in &prep.lines {
+            let mut span: Option<(i32, i32)> = None;
+            if let Some((lo, hi)) = sel {
+                if bi >= lo.block && bi <= hi.block {
+                    let s_ch = if bi == lo.block { lo.ch } else { 0 };
+                    let e_ch = if bi == hi.block { hi.ch } else { usize::MAX };
+                    let a = ln.start.max(s_ch);
+                    let b = ln.end.min(e_ch);
+                    if a < b {
+                        let la = a - ln.start;
+                        let lb = b - ln.start;
+                        if la < ln.xs.len() && lb < ln.xs.len() {
+                            span = Some((lx + ln.xs[la], lx + ln.xs[lb]));
+                        }
+                    }
+                }
+            }
+            if visible {
+                if let Some((xa, xb)) = span {
+                    if xb > xa {
+                        let hr = RECT { left: xa, top: ly, right: xb, bottom: ly + prep.line_h };
+                        FillRect(mem, &hr, hl_brush);
+                    }
+                }
+                draw_line(mem, if prep.is_tool { small } else { ui }, prep.color, &ln.text, lx, ly);
+            }
+            bgeom.lines.push(LineGeom { x: lx, y: ly, h: prep.line_h, start: ln.start, end: ln.end, ws: ln.xs.clone() });
+            ly += prep.line_h;
+        }
+        geom.push(bgeom);
+        y += prep.height + HEAD_GAP;
     }
+    chat.geom = geom;
+    DeleteObject(hl_brush as HGDIOBJ);
     RestoreDC(mem, saved_dc);
     DeleteObject(rgn as HGDIOBJ);
+    drop(chat);
 
     // input border
     let border = CreateSolidBrush(p.line);
@@ -426,13 +662,12 @@ unsafe fn paint_window(hwnd: HWND) {
     if max_scroll > 0 {
         let track_h = view_h - 8;
         let bar_h = ((view_h as f32 / total as f32) * track_h as f32).max(24.0) as i32;
-        let bar_y = lay.conv.top + 4 + ((chat.scroll as f32 / max_scroll as f32) * (track_h - bar_h) as f32) as i32;
+        let bar_y = lay.conv.top + 4 + ((scroll as f32 / max_scroll as f32) * (track_h - bar_h) as f32) as i32;
         let sb = CreateSolidBrush(p.line);
         let r = RECT { left: cw - 5, top: bar_y, right: cw - 2, bottom: bar_y + bar_h };
         FillRect(mem, &r, sb);
         DeleteObject(sb as HGDIOBJ);
     }
-    drop(chat);
 
     BitBlt(screen, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
@@ -450,6 +685,23 @@ unsafe fn get_text(h: HWND) -> String {
     String::from_utf16_lossy(&buf[..got.max(0) as usize])
 }
 
+unsafe fn set_clipboard(hwnd: HWND, text: &str) {
+    let w = wide(text);
+    if OpenClipboard(hwnd) == 0 { return; }
+    EmptyClipboard();
+    let bytes = w.len() * 2;
+    let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if !hmem.is_null() {
+        let dst = GlobalLock(hmem);
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, dst as *mut u8, bytes);
+            GlobalUnlock(hmem);
+            SetClipboardData(CF_UNICODETEXT as u32, hmem as HANDLE);
+        }
+    }
+    CloseClipboard();
+}
+
 unsafe fn copy_all(hwnd: HWND) {
     let text = {
         let chat = CHAT.lock().unwrap();
@@ -464,22 +716,12 @@ unsafe fn copy_all(hwnd: HWND) {
         }
         out
     };
-    let w = wide(&text);
-    unsafe {
-        if OpenClipboard(hwnd) == 0 { return; }
-        EmptyClipboard();
-        let bytes = w.len() * 2;
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if !hmem.is_null() {
-            let dst = GlobalLock(hmem);
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, dst as *mut u8, bytes);
-                GlobalUnlock(hmem);
-                SetClipboardData(CF_UNICODETEXT as u32, hmem as HANDLE);
-            }
-        }
-        CloseClipboard();
-    }
+    set_clipboard(hwnd, &text);
+}
+
+unsafe fn copy_selection(hwnd: HWND) {
+    let text = { let chat = CHAT.lock().unwrap(); selection_text(&chat) };
+    if !text.is_empty() { set_clipboard(hwnd, &text); }
 }
 
 unsafe fn update_status(hwnd: HWND) {
@@ -503,9 +745,79 @@ unsafe fn send_current(hwnd: HWND) {
         let mut chat = CHAT.lock().unwrap();
         chat.blocks.push(Block { role: Role::You, text: text.clone(), id: String::new() });
         chat.stick = true;
+        chat.sel_anchor = None;
+        chat.sel_focus = None;
     }
     send_prompt(&text);
     InvalidateRect(hwnd, null(), 0);
+}
+
+fn history_to_blocks(data: &serde_json::Value) -> Vec<Block> {
+    let mut blocks: Vec<Block> = Vec::new();
+    let msgs: Vec<serde_json::Value> = data.get("messages").and_then(|m| m.as_array()).cloned().unwrap_or_default();
+    let start = msgs.len().saturating_sub(80); // keep the window light: restore the tail of long sessions
+    for m in &msgs[start..] {
+        let role = m.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        let content = m.get("content");
+        match role {
+            "user" => {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(arr) = content.and_then(|c| c.as_array()) {
+                    for blk in arr {
+                        match blk.get("type").and_then(|x| x.as_str()) {
+                            Some("text") => if let Some(t) = blk.get("text").and_then(|x| x.as_str()) { parts.push(t.to_string()); },
+                            Some("image") => parts.push("[image]".to_string()),
+                            Some("media") => parts.push("[media]".to_string()),
+                            _ => {}
+                        }
+                    }
+                } else if let Some(t) = content.and_then(|c| c.as_str()) {
+                    parts.push(t.to_string());
+                }
+                let text = parts.join("\n").trim().to_string();
+                if !text.is_empty() { blocks.push(Block { role: Role::You, text, id: String::new() }); }
+            }
+            "assistant" => {
+                let mut cur = String::new();
+                if let Some(arr) = content.and_then(|c| c.as_array()) {
+                    for blk in arr {
+                        match blk.get("type").and_then(|x| x.as_str()) {
+                            Some("text") => {
+                                if let Some(t) = blk.get("text").and_then(|x| x.as_str()) {
+                                    if !cur.is_empty() { cur.push_str("\n\n"); }
+                                    cur.push_str(t);
+                                }
+                            }
+                            Some("toolCall") => {
+                                let t = cur.trim_end().to_string();
+                                if !t.is_empty() { blocks.push(Block { role: Role::Agent, text: t, id: String::new() }); }
+                                cur.clear();
+                                let name = blk.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
+                                let id = blk.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                let args = args_preview(blk.get("arguments").unwrap_or(&serde_json::Value::Null));
+                                let line = if args.is_empty() { format!("⚙ {name}") } else { format!("⚙ {name} · {args}") };
+                                blocks.push(Block { role: Role::Tool, text: line, id });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let t = cur.trim_end().to_string();
+                if !t.is_empty() { blocks.push(Block { role: Role::Agent, text: t, id: String::new() }); }
+            }
+            "toolResult" => {
+                let id = m.get("toolCallId").and_then(|x| x.as_str()).unwrap_or("");
+                let err = m.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
+                let result = truncate(&result_text(m), 1500);
+                if let Some(b) = blocks.iter_mut().rev().find(|b| b.role == Role::Tool && !b.id.is_empty() && b.id == id) {
+                    if err { b.text.push_str("\n✗ "); } else if !result.is_empty() { b.text.push('\n'); }
+                    if !result.is_empty() { b.text.push_str(result.trim_end()); }
+                }
+            }
+            _ => {}
+        }
+    }
+    blocks
 }
 
 unsafe fn apply_event(kind: usize, text: String) {
@@ -543,6 +855,29 @@ unsafe fn apply_event(kind: usize, text: String) {
         K_ERROR => {
             chat.streaming = false;
             chat.blocks.push(Block { role: Role::Error, text, id: String::new() });
+        }
+        K_HISTORY => {
+            if chat.blocks.is_empty() {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    chat.blocks = history_to_blocks(&v);
+                    chat.streaming = false;
+                    chat.stick = true;
+                    chat.scroll = 0;
+                    chat.geom.clear();
+                    chat.sel_anchor = None;
+                    chat.sel_focus = None;
+                }
+            }
+        }
+        K_STATE => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                let model = v.get("model")
+                    .and_then(|m| m.get("name").or_else(|| m.get("id")))
+                    .and_then(|x| x.as_str()).unwrap_or("").to_string();
+                let ctx = v.get("contextTokens").and_then(|x| x.as_u64()).unwrap_or(0);
+                let win = v.get("contextWindow").and_then(|x| x.as_u64()).unwrap_or(0);
+                if let Ok(mut st) = STATUS.lock() { *st = (model, ctx, win); }
+            }
         }
         _ => {}
     }
@@ -658,6 +993,8 @@ unsafe fn save_geometry(hwnd: HWND) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // borderless custom title bar: the whole window is client area (WS_THICKFRAME only gives the resize behaviour)
     if msg == WM_NCCALCSIZE && wp != 0 { return 0; }
+    if msg == WM_NCPAINT { return 0; }   // never let the system draw a frame around the borderless window
+    if msg == WM_NCACTIVATE { return 1; } // nor repaint it on focus changes
     if msg == st::msg() { // WinRust style switch: re-read the palette and fonts live
         apply_theme(hwnd);
         InvalidateRect(hwnd, null(), 1);
@@ -709,6 +1046,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             update_status(hwnd);
             if finished {
+                send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
                 let fg = GetForegroundWindow() == hwnd;
                 let minimized = IsIconic(hwnd) != 0;
                 if !fg || minimized {
@@ -815,11 +1153,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     }
                     ID_NEW => {
                         send_frame(serde_json::json!({ "id": cmd_id(), "type": "new_session" }).to_string());
+                        send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
                         let mut chat = CHAT.lock().unwrap();
                         chat.blocks.clear();
                         chat.streaming = false;
                         chat.scroll = 0;
                         chat.stick = true;
+                        chat.sel_anchor = None;
+                        chat.sel_focus = None;
+                        chat.dragging = false;
+                        chat.geom.clear();
                         drop(chat);
                         update_status(hwnd);
                     }
@@ -845,21 +1188,126 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }
-        WM_LBUTTONDOWN => { SetFocus(hwnd); return 0; }
+        WM_LBUTTONDOWN => {
+            SetFocus(hwnd);
+            let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut cr);
+            let lay = layout(cr.right, cr.bottom);
+            if pt.x >= lay.conv.left && pt.x < lay.conv.right && pt.y >= lay.conv.top && pt.y < lay.conv.bottom {
+                let mut chat = CHAT.lock().unwrap();
+                if let Some(p0) = hit_test(&chat, pt) {
+                    chat.sel_anchor = Some(p0);
+                    chat.sel_focus = Some(p0);
+                    chat.dragging = true;
+                }
+                drop(chat);
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            if CHAT.lock().unwrap().dragging {
+                let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+                let mut chat = CHAT.lock().unwrap();
+                if let Some(p0) = hit_test(&chat, pt) { chat.sel_focus = Some(p0); }
+                drop(chat);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let mut chat = CHAT.lock().unwrap();
+            if chat.dragging {
+                chat.dragging = false;
+                if chat.sel_anchor == chat.sel_focus {
+                    chat.sel_anchor = None;
+                    chat.sel_focus = None;
+                }
+                drop(chat);
+                ReleaseCapture();
+                InvalidateRect(hwnd, null(), 0);
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED => {
+            CHAT.lock().unwrap().dragging = false;
+            return 0;
+        }
+        WM_LBUTTONDBLCLK => {
+            let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            let mut chat = CHAT.lock().unwrap();
+            if let Some(pos) = hit_test(&chat, pt) {
+                if let Some(b) = chat.blocks.get(pos.block) {
+                    let chars: Vec<char> = b.text.chars().collect();
+                    if !chars.is_empty() {
+                        let i = pos.ch.min(chars.len() - 1);
+                        let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '\\');
+                        if chars[i].is_whitespace() {
+                            let mut a = i; while a > 0 && chars[a - 1].is_whitespace() { a -= 1; }
+                            let mut z = i + 1; while z < chars.len() && chars[z].is_whitespace() { z += 1; }
+                            chat.sel_anchor = Some(SelPos { block: pos.block, ch: a });
+                            chat.sel_focus = Some(SelPos { block: pos.block, ch: z });
+                        } else if word(chars[i]) {
+                            let mut a = i; while a > 0 && word(chars[a - 1]) { a -= 1; }
+                            let mut z = i + 1; while z < chars.len() && word(chars[z]) { z += 1; }
+                            chat.sel_anchor = Some(SelPos { block: pos.block, ch: a });
+                            chat.sel_focus = Some(SelPos { block: pos.block, ch: z });
+                        } else {
+                            chat.sel_anchor = Some(SelPos { block: pos.block, ch: i });
+                            chat.sel_focus = Some(SelPos { block: pos.block, ch: i + 1 });
+                        }
+                    }
+                }
+            }
+            drop(chat);
+            InvalidateRect(hwnd, null(), 0);
+            return 0;
+        }
         WM_RBUTTONUP => {
+            let has_sel = { let chat = CHAT.lock().unwrap(); sel_range(&chat).is_some() };
             let menu = CreatePopupMenu();
-            let label = wide(t!("Копировать всё", "Copy all"));
-            AppendMenuW(menu, MF_STRING, 1, label.as_ptr());
+            let m_copy = wide(t!("Копировать", "Copy"));
+            let m_all = wide(t!("Копировать всё", "Copy all"));
+            AppendMenuW(menu, MF_STRING | if has_sel { MF_ENABLED } else { MF_GRAYED }, 2, m_copy.as_ptr());
+            AppendMenuW(menu, MF_STRING, 1, m_all.as_ptr());
+            if has_sel { SetMenuDefaultItem(menu, 2, 0); }
             let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
             ClientToScreen(hwnd, &mut pt);
             let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
             DestroyMenu(menu);
-            if chosen == 1 { copy_all(hwnd); }
+            if chosen == 2 { copy_selection(hwnd); }
+            else if chosen == 1 { copy_all(hwnd); }
             return 0;
         }
         WM_KEYDOWN => {
             if wp == 'C' as usize && GetKeyState(VK_CONTROL as i32) < 0 {
-                copy_all(hwnd);
+                let has_sel = { let chat = CHAT.lock().unwrap(); sel_range(&chat).is_some() };
+                if has_sel { copy_selection(hwnd); } else { copy_all(hwnd); }
+                return 0;
+            }
+            if wp == VK_ESCAPE as usize {
+                let mut chat = CHAT.lock().unwrap();
+                if chat.sel_anchor.is_some() {
+                    chat.sel_anchor = None;
+                    chat.sel_focus = None;
+                    drop(chat);
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+            }
+            if wp == VK_HOME as usize || wp == VK_END as usize || wp == VK_PRIOR as usize || wp == VK_NEXT as usize {
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut cr);
+                let step = ((cr.bottom - 160) * 3 / 4).max(60);
+                let mut chat = CHAT.lock().unwrap();
+                if wp == VK_HOME as usize { chat.scroll = 0; chat.stick = false; }
+                else if wp == VK_END as usize { chat.stick = true; }
+                else if wp == VK_PRIOR as usize { chat.stick = false; chat.scroll = (chat.scroll - step).max(0); }
+                else { chat.stick = false; chat.scroll += step; }
+                drop(chat);
+                InvalidateRect(hwnd, null(), 0);
                 return 0;
             }
         }
@@ -883,11 +1331,11 @@ unsafe fn register_wide(class_name: &str) -> Vec<u16> {
     let cname = wide(class_name);
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
-        style: CS_HREDRAW | CS_VREDRAW,
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
         lpfnWndProc: Some(proc),
         hInstance: GetModuleHandleW(null_mut()),
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-        hbrBackground: null_mut(),
+        hbrBackground: CreateSolidBrush(pal().bg),
         lpszClassName: cname.as_ptr(),
         hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
         ..std::mem::zeroed()
