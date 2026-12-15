@@ -568,7 +568,9 @@ unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(h, &mut ps);
                 if !hdc.is_null() {
-                    let ready = SURFACE.with_borrow(|s| s.ready);
+                    // Re-entrant paint during icon extraction (SHGetFileInfoW pumps messages) while render_core
+                    // already holds SURFACE mutably: skip the nested borrow, render_core returns early anyway.
+                    let ready = if RENDERING.get() { true } else { SURFACE.with_borrow(|s| s.ready) };
                     render_core(h, (ready && !rect_empty(ps.rcPaint)).then_some(ps.rcPaint), Some(hdc));
                 }
                 EndPaint(h, &ps);
@@ -577,7 +579,13 @@ unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
         }
         WM_PRINTCLIENT if !LIVE_MODE.get() => { if !(wp as HDC).is_null() { render_core(h, None, Some(wp as HDC)); } return 0; }
         WM_DESK_RENDER => { render_core(h, None, None); return 0; }
-        WM_SIZE => { let r = DefSubclassProc(h, m, wp, lp); SURFACE.with_borrow_mut(|s| s.ready = false); render_core(h, None, None); return r; }
+        WM_SIZE => {
+            let r = DefSubclassProc(h, m, wp, lp);
+            // Same re-entrancy as WM_PAINT: don't borrow SURFACE while an outer render holds it.
+            if !RENDERING.get() { SURFACE.with_borrow_mut(|s| s.ready = false); }
+            render_core(h, None, None);
+            return r;
+        }
         WM_LBUTTONDOWN => {
             let hit = hit_item(h, pt);
             if hit < 0 {
