@@ -12,6 +12,7 @@
 //! - Size and place: %APPDATA%\WinRust\agent-window.txt. pi path: %APPDATA%\WinRust\agent-pi.txt,
 //!   else pi.exe next to agent.exe, else PATH.
 
+#![windows_subsystem = "windows"]
 #![allow(unsafe_op_in_unsafe_fn)]
 
 #[macro_use]
@@ -21,6 +22,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::Mutex;
@@ -32,8 +34,8 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON, SetWindowTheme};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, RegisterHotKey, SetFocus, MOD_WIN, VK_CONTROL, VK_RETURN, VK_SHIFT};
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON, SetWindowTheme, WM_MOUSELEAVE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, RegisterHotKey, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, MOD_WIN, VK_CONTROL, VK_RETURN, VK_SHIFT};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use winrust_common::style::{self as st, mix, pal, rgb};
@@ -47,6 +49,11 @@ const K_DONE: usize = 6;
 const K_ERROR: usize = 7;
 
 const HOTKEY_ID: i32 = 1;
+const TITLE_H: i32 = 34;
+const ID_MIN: i32 = 105;
+const ID_MAX: i32 = 106;
+const ID_CLOSE: i32 = 107;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ID_INPUT: i32 = 101;
 const ID_SEND: i32 = 102;
 const ID_NEW: i32 = 103;
@@ -61,6 +68,8 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 static FONT_UI: AtomicIsize = AtomicIsize::new(0);
 static FONT_SMALL: AtomicIsize = AtomicIsize::new(0);
+static FONT_GLYPH: AtomicIsize = AtomicIsize::new(0);
+static HOT_TITLE: AtomicIsize = AtomicIsize::new(0); // hover bits: 0 min, 1 max, 2 close
 static BRUSH_INPUT: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -146,6 +155,8 @@ fn start_pi() {
         cmd.arg("--yolo");
     }
     cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+    // no console window flashes when pi is spawned from this GUI process (pi itself may run npm etc.)
+    cmd.creation_flags(CREATE_NO_WINDOW);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => { post_event(K_ERROR, format!("could not start {} (--mode rpc): {e}", exe.display())); return; }
@@ -223,7 +234,7 @@ fn send_prompt(text: &str) {
 // ---------- layout ----------
 
 #[derive(Clone, Copy)]
-struct Layout { conv: RECT, input: RECT, send: RECT, newb: RECT, retry: RECT }
+struct Layout { conv: RECT, input: RECT, send: RECT, newb: RECT, retry: RECT, tmin: RECT, tmax: RECT, tclose: RECT }
 
 fn layout(cw: i32, ch: i32) -> Layout {
     let pad = 10;
@@ -234,12 +245,16 @@ fn layout(cw: i32, ch: i32) -> Layout {
     let new_w = 92;
     let retry_w = 72;
     let toolbar_y = ch - pad - input_h - gap - small_h;
+    let bw = 44;
     Layout {
-        conv: RECT { left: 0, top: 0, right: cw, bottom: toolbar_y - 6 },
+        conv: RECT { left: 0, top: TITLE_H, right: cw, bottom: toolbar_y - 6 },
         input: RECT { left: pad, top: ch - pad - input_h, right: cw - pad - send_w - gap, bottom: ch - pad },
         send: RECT { left: cw - pad - send_w, top: ch - pad - input_h, right: cw - pad, bottom: ch - pad },
         newb: RECT { left: pad, top: toolbar_y, right: pad + new_w, bottom: toolbar_y + small_h },
         retry: RECT { left: pad + new_w + 8, top: toolbar_y, right: pad + new_w + 8 + retry_w, bottom: toolbar_y + small_h },
+        tclose: RECT { left: cw - bw, top: 0, right: cw, bottom: TITLE_H },
+        tmax: RECT { left: cw - 2 * bw, top: 0, right: cw - bw, bottom: TITLE_H },
+        tmin: RECT { left: cw - 3 * bw, top: 0, right: cw - 2 * bw, bottom: TITLE_H },
     }
 }
 
@@ -264,6 +279,12 @@ unsafe fn apply_theme(hwnd: HWND) {
     for f in [FONT_UI.swap(ui as isize, Relaxed), FONT_SMALL.swap(small as isize, Relaxed)] {
         if f != 0 { DeleteObject(f as HGDIOBJ); }
     }
+    let gface = wide("Segoe MDL2 Assets");
+    let glyph = CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, gface.as_ptr());
+    let oldg = FONT_GLYPH.swap(glyph as isize, Relaxed);
+    if oldg != 0 { DeleteObject(oldg as HGDIOBJ); }
+    let corner: i32 = 2; // DWMWCP_ROUND
+    DwmSetWindowAttribute(hwnd, 33, (&corner as *const i32).cast(), 4);
     let old_brush = BRUSH_INPUT.swap(CreateSolidBrush(mix(pal().bg, pal().text, 0.07)) as isize, Relaxed);
     if old_brush != 0 { DeleteObject(old_brush as HGDIOBJ); }
     let input = GetDlgItem(hwnd, ID_INPUT);
@@ -317,6 +338,28 @@ unsafe fn paint_window(hwnd: HWND) {
     let bg_brush = CreateSolidBrush(p.bg);
     FillRect(mem, &cr, bg_brush);
     DeleteObject(bg_brush as HGDIOBJ);
+
+    // title bar: a slightly lifted strip, a hairline under it and the window title
+    let tb = CreateSolidBrush(mix(p.bg, p.text, 0.035));
+    let tr = RECT { left: 0, top: 0, right: cw, bottom: TITLE_H };
+    FillRect(mem, &tr, tb);
+    DeleteObject(tb as HGDIOBJ);
+    let hl = CreateSolidBrush(p.line);
+    let hr = RECT { left: 0, top: TITLE_H - 1, right: cw, bottom: TITLE_H };
+    FillRect(mem, &hr, hl);
+    DeleteObject(hl as HGDIOBJ);
+    {
+        let mut tbuf = vec![0u16; 256];
+        let n = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
+        let title = String::from_utf16_lossy(&tbuf[..n.max(0) as usize]);
+        let oldf = SelectObject(mem, font_handle(&FONT_UI) as HGDIOBJ);
+        SetTextColor(mem, p.text);
+        SetBkMode(mem, TRANSPARENT as i32);
+        let tw = wide(&title);
+        let mut trc = RECT { left: 14, top: 0, right: cw - 140, bottom: TITLE_H };
+        DrawTextW(mem, tw.as_ptr(), -1, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(mem, oldf);
+    }
 
     let ui = font_handle(&FONT_UI);
     let small = font_handle(&FONT_SMALL);
@@ -522,11 +565,46 @@ unsafe extern "system" fn input_sub(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _
 
 unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
     let p = pal();
+    let id = dis.CtlID as i32;
+    let title_bg = mix(p.bg, p.text, 0.035);
+    let idx = match id { ID_MIN => 0, ID_MAX => 1, ID_CLOSE => 2, _ => -1 };
     let pressed = dis.itemState & ODS_SELECTED as u32 != 0;
-    let (bg, fg) = match dis.CtlID {
-        x if x == ID_SEND as u32 => (if pressed { mix(p.accent, 0, 0.25) } else { p.accent }, contrast_fg(p.accent)),
-        _ => (if pressed { p.active } else { mix(p.bg, p.text, 0.08) }, p.text),
-    };
+    let is_hot = idx >= 0 && (HOT_TITLE.load(Relaxed) >> idx) & 1 != 0;
+    // clear the whole item rect with what sits behind the rounded shape (kills the white native corners)
+    let under = if idx >= 0 { title_bg } else { p.bg };
+    let ub = CreateSolidBrush(under);
+    FillRect(dis.hDC, &dis.rcItem, ub);
+    DeleteObject(ub as HGDIOBJ);
+    let mut tmp = vec![0u16; 64];
+    let n = GetWindowTextW(dis.hwndItem, tmp.as_mut_ptr(), 64);
+    let label = String::from_utf16_lossy(&tmp[..n.max(0) as usize]);
+
+    if idx >= 0 {
+        // custom title bar buttons: a glyph, full-cell hover, red close
+        let (bg, fg) = if id == ID_CLOSE {
+            if is_hot || pressed { (rgb(232, 17, 35), rgb(255, 255, 255)) } else { (under, p.text) }
+        } else if pressed { (mix(under, p.text, 0.20), p.text) }
+        else if is_hot { (mix(under, p.text, 0.12), p.text) }
+        else { (under, p.text) };
+        if bg != under {
+            let b = CreateSolidBrush(bg);
+            FillRect(dis.hDC, &dis.rcItem, b);
+            DeleteObject(b as HGDIOBJ);
+        }
+        let old = SelectObject(dis.hDC, font_handle(&FONT_GLYPH) as HGDIOBJ);
+        SetTextColor(dis.hDC, fg);
+        SetBkMode(dis.hDC, TRANSPARENT as i32);
+        let w = wide(&label);
+        let mut rc = dis.rcItem;
+        DrawTextW(dis.hDC, w.as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dis.hDC, old);
+        return;
+    }
+
+    let (bg, fg) = if id == ID_SEND {
+        (if pressed { mix(p.accent, 0, 0.25) } else { p.accent }, contrast_fg(p.accent))
+    } else if pressed { (p.active, p.text) }
+    else { (mix(p.bg, p.text, 0.08), p.text) };
     let old = SelectObject(dis.hDC, font_handle(&FONT_SMALL) as HGDIOBJ);
     let b = CreateSolidBrush(bg);
     let pen = CreatePen(PS_SOLID as i32, 1, p.line);
@@ -538,15 +616,35 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
     SelectObject(dis.hDC, oldpen);
     DeleteObject(pen as HGDIOBJ);
     DeleteObject(b as HGDIOBJ);
-    let mut tmp = vec![0u16; 64];
-    let n = GetWindowTextW(dis.hwndItem, tmp.as_mut_ptr(), 64);
-    let label = String::from_utf16_lossy(&tmp[..n.max(0) as usize]);
     SetTextColor(dis.hDC, fg);
     SetBkMode(dis.hDC, TRANSPARENT as i32);
     let w = wide(&label);
     let mut rc = r;
     DrawTextW(dis.hDC, w.as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dis.hDC, old);
+}
+
+unsafe extern "system" fn title_sub(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, idx: usize, _data: usize) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let mask = HOT_TITLE.load(Relaxed);
+            if (mask >> idx) & 1 == 0 {
+                HOT_TITLE.store(mask | (1 << idx), Relaxed);
+                let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                tme.cbSize = size_of::<TRACKMOUSEEVENT>() as u32;
+                tme.dwFlags = TME_LEAVE;
+                tme.hwndTrack = h;
+                TrackMouseEvent(&mut tme);
+                InvalidateRect(h, null(), 0);
+            }
+        }
+        WM_MOUSELEAVE => {
+            HOT_TITLE.fetch_and(!(1 << idx), Relaxed);
+            InvalidateRect(h, null(), 0);
+        }
+        _ => {}
+    }
+    DefSubclassProc(h, msg, wp, lp)
 }
 
 unsafe fn save_geometry(hwnd: HWND) {
@@ -558,6 +656,8 @@ unsafe fn save_geometry(hwnd: HWND) {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // borderless custom title bar: the whole window is client area (WS_THICKFRAME only gives the resize behaviour)
+    if msg == WM_NCCALCSIZE && wp != 0 { return 0; }
     if msg == st::msg() { // WinRust style switch: re-read the palette and fonts live
         apply_theme(hwnd);
         InvalidateRect(hwnd, null(), 1);
@@ -582,6 +682,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             SetWindowTextW(newb, wide(t!("Новый чат", "New chat")).as_ptr());
             SetWindowTextW(retry, wide(t!("Повторить", "Retry")).as_ptr());
             SetWindowTextW(send, wide(t!("Отправить", "Send")).as_ptr());
+            let mk_title_btn = |glyph: &str, id: i32| CreateWindowExW(0, wide("BUTTON").as_ptr(), wide(glyph).as_ptr(),
+                (WS_CHILD as i32 | WS_VISIBLE as i32 | BS_OWNERDRAW) as u32,
+                0, 0, 10, 10, hwnd, id as *mut c_void, inst, null());
+            let tmin = mk_title_btn("\u{E921}", ID_MIN);
+            let tmax = mk_title_btn("\u{E922}", ID_MAX);
+            let tclose = mk_title_btn("\u{E8BB}", ID_CLOSE);
+            SetWindowSubclass(tmin, Some(title_sub), 0, 0);
+            SetWindowSubclass(tmax, Some(title_sub), 1, 0);
+            SetWindowSubclass(tclose, Some(title_sub), 2, 0);
             let _ = input;
             apply_theme(hwnd);
             let cue = wide(t!("Спросить pi…", "Ask pi…"));
@@ -621,6 +730,41 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             send_current(hwnd);
             return 0;
         }
+        WM_NCHITTEST => {
+            let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            ScreenToClient(hwnd, &mut pt);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut cr);
+            if IsZoomed(hwnd) == 0 {
+                let b = 6;
+                let (l, r) = (pt.x < b, pt.x >= cr.right - b);
+                let (t, bo) = (pt.y < b, pt.y >= cr.bottom - b);
+                if t && l { return HTTOPLEFT as LRESULT; }
+                if t && r { return HTTOPRIGHT as LRESULT; }
+                if bo && l { return HTBOTTOMLEFT as LRESULT; }
+                if bo && r { return HTBOTTOMRIGHT as LRESULT; }
+                if l { return HTLEFT as LRESULT; }
+                if r { return HTRIGHT as LRESULT; }
+                if t { return HTTOP as LRESULT; }
+                if bo { return HTBOTTOM as LRESULT; }
+            }
+            if pt.y < TITLE_H { return HTCAPTION as LRESULT; }
+            return HTCLIENT as LRESULT;
+        }
+        WM_GETMINMAXINFO => {
+            // a maximized borderless window must still stop at the work area (not cover the bar)
+            let mmi = &mut *(lp as *mut MINMAXINFO);
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) != 0 {
+                mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+            }
+            return 0;
+        }
         WM_SIZE => {
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut cr);
@@ -632,6 +776,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             mv(GetDlgItem(hwnd, ID_SEND), lay.send);
             mv(GetDlgItem(hwnd, ID_NEW), lay.newb);
             mv(GetDlgItem(hwnd, ID_RETRY), lay.retry);
+            mv(GetDlgItem(hwnd, ID_MIN), lay.tmin);
+            mv(GetDlgItem(hwnd, ID_MAX), lay.tmax);
+            mv(GetDlgItem(hwnd, ID_CLOSE), lay.tclose);
+            let zoomed = IsZoomed(hwnd) != 0;
+            SetWindowTextW(GetDlgItem(hwnd, ID_MAX), wide(if zoomed { "\u{E923}" } else { "\u{E922}" }).as_ptr());
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }
@@ -677,6 +826,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     ID_RETRY => {
                         send_frame(serde_json::json!({ "id": cmd_id(), "type": "retry" }).to_string());
                     }
+                    ID_MIN => { ShowWindow(hwnd, SW_MINIMIZE); }
+                    ID_MAX => {
+                        if IsZoomed(hwnd) != 0 { ShowWindow(hwnd, SW_RESTORE); } else { ShowWindow(hwnd, SW_MAXIMIZE); }
+                    }
+                    ID_CLOSE => { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
                     _ => {}
                 }
             }
@@ -746,7 +900,8 @@ fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let class = register_wide("WinRustAgent");
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("WinRust Agent").as_ptr(), WS_OVERLAPPEDWINDOW,
+        let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
+        let hwnd = CreateWindowExW(WS_EX_APPWINDOW, class.as_ptr(), wide("WinRust Agent").as_ptr(), style,
             CW_USEDEFAULT, CW_USEDEFAULT, 440, 660, null_mut(), null_mut(), GetModuleHandleW(null_mut()), null());
         if let Ok(s) = std::fs::read_to_string(appdata().join("WinRust").join("agent-window.txt")) {
             let n: Vec<i32> = s.split_whitespace().filter_map(|x| x.parse().ok()).collect();
