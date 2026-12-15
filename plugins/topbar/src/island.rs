@@ -328,16 +328,20 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     pill_mask(dc, w, h, radius, notch());
     let mask: Vec<u8> = px.iter().map(|p| (p >> 8 & 0xFF) as u8).collect(); // green channel = coverage
 
-    // 2. the content on the bar's own colours, a hairline of its line colour around it
+    // 2. the content: the island keeps its own look — its own background colour (default black) and its own opacity
     let p = pal();
     let dib = |c: u32| (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255); // COLORREF -> DIB pixel
-    px.fill(dib(p.line));
+    let bg = i18n::style::island_color().unwrap_or(0x00_00_00); // the user's pick, RRGGBB
+    let island_bg = 0xFF00_0000u32 | dib(bg); // opaque DIB pixel
+    px.fill(island_bg);
     let inset = sc(1).max(1) as f32;
     let (iy, ih) = if notch() { (0.0, h as f32 - inset) } else { (inset, h as f32 - 2.0 * inset) };
-    gp_rounded(dc, inset, iy, w as f32 - 2.0 * inset, ih, (radius - 2.0 * inset).max(1.0), notch(), 0xFF00_0000 | dib(p.bg));
+    gp_rounded(dc, inset, iy, w as f32 - 2.0 * inset, ih, (radius - 2.0 * inset).max(1.0), notch(), island_bg);
     SetBkMode(dc, TRANSPARENT as i32);
     let fonts = island_fonts();
-    let (white, dim, accent) = (p.text, p.dim, p.accent);
+    // On a light island background the text flips to dark so it stays readable
+    let lum = (bg >> 16 & 255) as u32 * 299 + (bg >> 8 & 255) as u32 * 587 + (bg & 255) as u32 * 114;
+    let (white, dim, accent) = if lum / 1000 > 128 { (0x1A_1A_1A, 0x5A_5A_5A, p.accent) } else { (p.text, p.dim, p.accent) };
     let top_pad = if notch() { sc(NOTCH_EXTRA as i32) } else { 0 };
     let (time, _) = clock_texts();
     if h > sc(14) {
@@ -349,7 +353,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
                 Some(m) => {
                     // top row: a tile in the accent's tint, title over artist, the equalizer while it plays
                     let art = RECT { left: sc(18), top: y(18), right: sc(66), bottom: y(66) };
-                    round_fill(dc, art, mix(p.bg, accent, 0.28), sc(24) as f32);
+                    round_fill(dc, art, mix(bg, accent, 0.28), sc(24) as f32);
                     SelectObject(dc, fonts.art);
                     text(dc, "\u{EC4F}", art, accent, DT_CENTER); // music note
                     let right = w - sc(if m.playing { 52 } else { 22 });
@@ -411,7 +415,7 @@ unsafe fn render(hwnd: HWND, m: Option<&crate::quick::Media>) {
     }
 
     // 3. coverage -> premultiplied alpha; GDI left alpha 0 everywhere, so it is set from the mask alone
-    let a_all = (alpha.clamp(0.0, 1.0) * 255.0 * i18n::style::bar_opacity() as f32 / 100.0) as u32; // the bar's transparency too
+    let a_all = (alpha.clamp(0.0, 1.0) * 255.0 * i18n::style::island_opacity() as f32 / 100.0) as u32; // the island's own transparency
     for (p, &c) in px.iter_mut().zip(mask.iter()) {
         let a = c as u32 * a_all / 255;
         let (r, g, b) = ((*p >> 16 & 255) * a / 255, (*p >> 8 & 255) * a / 255, (*p & 255) * a / 255);

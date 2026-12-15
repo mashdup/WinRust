@@ -402,6 +402,19 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     flip(Opt::IslandSlim);
                     island::update();
                 }),
+                {
+                    let cur = st::island_color();
+                    let shown = cur.unwrap_or(0x00_00_00);
+                    let hint = if cur.is_some() { t!("свой", "custom", ja: "カスタム", pt: "personalizada", zh: "自定义") } else { t!("чёрный (по умолчанию)", "black (default)", ja: "黒（既定）", pt: "preto (padrão)", zh: "黑色（默认）") };
+                    Row::new(t!("Цвет фона острова", "Island background", ja: "アイランドの背景色", pt: "Cor de fundo da ilha", zh: "岛屿背景色", es: "Fondo de la isla", de: "Hintergrund der Insel", fr: "Fond de l'île", tr: "Ada arka planı", tw: "島背景色", ko: "섬 배경색"), Kind::Action, move |_| pick_island_color(shown)).swatch(shown).hint(hint)
+                },
+                {
+                    let opts: Vec<_> = [100u8, 85, 70, 55, 40].into_iter().map(|v| (v, pct(v))).collect();
+                    choice(t!("Непрозрачность острова", "Island opacity", ja: "アイランドの不透明度", pt: "Opacidade da ilha", zh: "岛不透明度", es: "Opacidad de la isla", de: "Deckkraft der Insel", fr: "Opacité de l'île", tr: "Ada saydamlığı", tw: "島不透明度", ko: "섬 불투명도"), &opts, st::island_opacity(), |v| {
+                        st::set_island_opacity(v);
+                        island::update();
+                    })
+                },
                 Row::new(t!("Наведите, чтобы раскрыть; клик закрепляет, правый клик сворачивает", "Hover to open it; a click keeps it open, a right click folds it", ja: "ポインターで展開、クリックで固定、右クリックでたたむ", pt: "Passe o mouse para abrir; um clique fixa, o botão direito recolhe", zh: "悬停展开；单击保持展开，右键收起"), Kind::Head, |_| {}),
             ]
         }
@@ -435,6 +448,22 @@ unsafe fn rows(s: usize) -> Vec<Row> {
 }
 
 /// One colour of the look, from the Windows colour dialog.
+unsafe fn pick_island_color(now: u32) {
+    use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
+    static CUST: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);
+    let mut cust = CUST.lock().unwrap();
+    let mut cc: CHOOSECOLORW = zeroed();
+    cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
+    cc.hwndOwner = WIN.get();
+    cc.rgbResult = now;
+    cc.lpCustColors = cust.as_mut_ptr();
+    cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+    if ChooseColorW(&mut cc) != 0 {
+        i18n::style::set_island_color(Some(cc.rgbResult));
+        island::update();
+    }
+}
+
 unsafe fn pick_color(i: usize, now: u32) {
     use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
     static CUST: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);

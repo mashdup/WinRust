@@ -521,6 +521,66 @@ pub fn set_bar_opacity(v: u8) {
     }
 }
 
+/// The Dynamic Island keeps its own look: its own opacity (percent, 30..=100) and its own background colour.
+fn island_opacity_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("island-opacity.txt"))
+}
+
+static ISLAND_OPACITY: AtomicU8 = AtomicU8::new(100);
+static ISLAND_OPACITY_AT: AtomicU64 = AtomicU64::new(0);
+
+/// How opaque the Dynamic Island is, percent (30..=100). Re-read once a second.
+pub fn island_opacity() -> u8 {
+    if now_ms().saturating_sub(ISLAND_OPACITY_AT.load(Relaxed)) > 1000 {
+        let v = island_opacity_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).map_or(100, |v| v.clamp(30, 100));
+        ISLAND_OPACITY.store(v, Relaxed);
+        ISLAND_OPACITY_AT.store(now_ms(), Relaxed);
+    }
+    ISLAND_OPACITY.load(Relaxed)
+}
+
+pub fn set_island_opacity(v: u8) {
+    let v = v.clamp(30, 100);
+    ISLAND_OPACITY.store(v, Relaxed);
+    ISLAND_OPACITY_AT.store(now_ms(), Relaxed);
+    if let Some(f) = island_opacity_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+}
+
+fn island_color_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("island-color.txt"))
+}
+
+static ISLAND_COLOR: std::sync::Mutex<Option<(u64, u32)>> = std::sync::Mutex::new(None); // (read at, RRGGBB)
+
+/// The island's background colour (0xRRGGBB), or None for the default black. Re-read once a second.
+pub fn island_color() -> Option<u32> {
+    let mut cache = ISLAND_COLOR.lock().unwrap();
+    let fresh = cache.as_ref().is_some_and(|(at, _)| now_ms().saturating_sub(*at) <= 1000);
+    if !fresh {
+        let v = island_color_file().and_then(|f| std::fs::read_to_string(f).ok())
+            .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches('#'), 16).ok())
+            .filter(|v| *v <= 0xFF_FFFF);
+        *cache = Some((now_ms(), v.unwrap_or(0)));
+        if v.is_none() { return None; }
+    }
+    cache.as_ref().and_then(|(_, v)| (*v != 0).then_some(*v))
+}
+
+/// Sets the island's background colour; None goes back to the default black.
+pub fn set_island_color(c: Option<u32>) {
+    if let Some(f) = island_color_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = match c {
+            Some(c) => std::fs::write(f, format!("{:06X}", c & 0xFF_FFFF)),
+            None => std::fs::remove_file(f),
+        };
+    }
+    *ISLAND_COLOR.lock().unwrap() = Some((now_ms(), c.unwrap_or(0)));
+}
+
 /// A saved look (a "template"): the style, the user's colours and the bar's opacity. One per line of
 /// %ProgramData%\WinRust\themes.txt: `name<TAB>style<TAB>opacity<TAB>bg=RRGGBB;text=RRGGBB;`.
 #[derive(Clone, PartialEq, Debug)]
