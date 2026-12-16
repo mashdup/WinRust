@@ -9,6 +9,8 @@
 //!   their results; the wheel scrolls, Ctrl+C or the right-click menu copies the whole transcript.
 //! - Enter sends, Shift+Enter is a newline; the Send button turns into Stop while pi is working;
 //!   New chat / Retry sit under the conversation. Win+C toggles the window.
+//! - Closing the window hides it to the tray (the session keeps running); left-click the tray icon to
+//!   bring it back, right-click to open the menu with Close, which ends pi and exits.
 //! - Size and place: %APPDATA%\WinRust\agent-window.txt. pi path: %APPDATA%\WinRust\agent-pi.txt,
 //!   else pi.exe next to agent.exe, else PATH.
 //! - v3: the previous session is resumed on launch (pi --continue + get_messages) and shown;
@@ -31,7 +33,7 @@ use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::os::windows::process::CommandExt;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::Relaxed};
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
@@ -40,14 +42,21 @@ use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, O
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON, SetWindowTheme, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, MOD_WIN, VK_CONTROL, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use winrust_common::style::{self as st, mix, pal, rgb};
 
 const WM_PI_EVENT: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+const WM_QUIT_AGENT: u32 = WM_APP + 3;
+const TRAY_UID: u32 = 1;
+const TRAY_TIMER: usize = 98;
+const TRAY_CMD_OPEN: i32 = 1;
+const TRAY_CMD_CLOSE: i32 = 2;
 const K_AGENT_START: usize = 2;
 const K_DELTA: usize = 3;
 const K_TOOL_START: usize = 4;
@@ -78,6 +87,9 @@ static PI_IN: Mutex<Option<std::process::ChildStdin>> = Mutex::new(None);
 // pi events waiting for the UI thread; WM_PI_EVENT is just the wake-up signal
 static EVENTS: Mutex<VecDeque<(usize, String)>> = Mutex::new(VecDeque::new());
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
+static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
+static PI_PID: AtomicU32 = AtomicU32::new(0);
 
 static FONT_UI: AtomicIsize = AtomicIsize::new(0);
 static FONT_SMALL: AtomicIsize = AtomicIsize::new(0);
@@ -273,6 +285,7 @@ fn start_pi() {
         Ok(c) => c,
         Err(e) => { post_event(K_ERROR, format!("could not start {} (--mode rpc): {e}", exe.display())); return; }
     };
+    PI_PID.store(child.id(), Relaxed);
     *PI_IN.lock().unwrap() = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
     std::thread::spawn(move || {
@@ -343,6 +356,7 @@ fn start_pi() {
             }
         }
         *PI_IN.lock().unwrap() = None;
+        PI_PID.store(0, Relaxed);
         post_event(K_ERROR, t!("процесс pi остановлен", "pi stopped").to_string());
         let _ = child.wait();
     });
@@ -1693,11 +1707,85 @@ unsafe fn save_geometry(hwnd: HWND) {
     let _ = std::fs::write(dir.join("agent-window.txt"), format!("{} {} {} {}", r.left, r.top, r.right - r.left, r.bottom - r.top));
 }
 
+unsafe fn tray_nid(hwnd: HWND) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = TRAY_UID;
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    let inst = GetModuleHandleW(null_mut());
+    let mut ic = LoadIconW(inst, 1 as *const u16);
+    if ic.is_null() { ic = LoadIconW(null_mut(), IDI_APPLICATION); }
+    nid.hIcon = ic;
+    let tip = wide("WinRust Agent");
+    let n = tip.len().min(nid.szTip.len());
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    nid
+}
+
+unsafe fn tray_add(hwnd: HWND) {
+    let nid = tray_nid(hwnd);
+    if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+        TRAY_ADDED.store(true, Relaxed);
+        KillTimer(hwnd, TRAY_TIMER);
+    } else {
+        TRAY_ADDED.store(false, Relaxed);
+        SetTimer(hwnd, TRAY_TIMER, 3000, None);
+    }
+}
+
+unsafe fn tray_remove(hwnd: HWND) {
+    if TRAY_ADDED.swap(false, Relaxed) {
+        let nid = tray_nid(hwnd);
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+    KillTimer(hwnd, TRAY_TIMER);
+}
+
+unsafe fn show_agent(hwnd: HWND) {
+    ShowWindow(hwnd, SW_RESTORE);
+    ShowWindow(hwnd, SW_SHOW);
+    SetForegroundWindow(hwnd);
+    if VIEW.load(Relaxed) == 0 { SetFocus(GetDlgItem(hwnd, ID_INPUT)); }
+}
+
+unsafe fn stop_pi() {
+    *PI_IN.lock().unwrap() = None;
+    let pid = PI_PID.swap(0, Relaxed);
+    if pid != 0 {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+}
+
+unsafe fn tray_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    let m_open = wide(t!("Открыть", "Open"));
+    let m_close = wide(t!("Закрыть", "Close"));
+    AppendMenuW(menu, MF_STRING, TRAY_CMD_OPEN as usize, m_open.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, TRAY_CMD_CLOSE as usize, m_close.as_ptr());
+    SetMenuDefaultItem(menu, TRAY_CMD_OPEN as u32, 0);
+    let mut pt: POINT = std::mem::zeroed();
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+    DestroyMenu(menu);
+    PostMessageW(hwnd, 0 /* WM_NULL */, 0, 0);
+    if chosen == TRAY_CMD_OPEN { show_agent(hwnd); }
+    else if chosen == TRAY_CMD_CLOSE { PostMessageW(hwnd, WM_QUIT_AGENT, 0, 0); }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // borderless custom title bar: the whole window is client area (WS_THICKFRAME only gives the resize behaviour)
     if msg == WM_NCCALCSIZE && wp != 0 { return 0; }
     if msg == WM_NCPAINT { return 0; }   // never let the system draw a frame around the borderless window
     if msg == WM_NCACTIVATE { return 1; } // nor repaint it on focus changes
+    if msg == TASKBAR_MSG.load(Relaxed) && msg != 0 { tray_add(hwnd); return 0; } // shell restarted: re-register
     if msg == st::msg() { // WinRust style switch: re-read the palette and fonts live
         apply_theme(hwnd);
         InvalidateRect(hwnd, null(), 1);
@@ -1741,6 +1829,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let cue = wide(t!("Спросить pi…", "Ask pi…"));
             SendMessageW(input, 0x1501 /* EM_SETCUEBANNER */, 1, cue.as_ptr() as isize);
             SetWindowSubclass(input, Some(input_sub), 1, 0);
+            tray_add(hwnd);
             start_pi();
             if std::env::var_os("WINRUST_AGENT_SELFTEST").is_some() { SetTimer(hwnd, 99, 1400, None); }
             return 0;
@@ -1766,6 +1855,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     FlashWindowEx(&fi);
                 }
             }
+            return 0;
+        }
+        WM_TIMER if wp == TRAY_TIMER => {
+            tray_add(hwnd);
             return 0;
         }
         WM_TIMER if wp == 99 => {
@@ -2103,15 +2196,38 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_HOTKEY if wp as i32 == HOTKEY_ID => {
             if IsWindowVisible(hwnd) == 0 || (GetWindowLongW(hwnd, GWL_STYLE) as u32) & WS_MINIMIZE != 0 {
-                ShowWindow(hwnd, SW_RESTORE);
-                SetForegroundWindow(hwnd);
+                show_agent(hwnd);
             } else {
                 ShowWindow(hwnd, SW_MINIMIZE);
             }
             return 0;
         }
+        WM_TRAY => {
+            let ev = lp as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                show_agent(hwnd);
+            } else if ev == WM_RBUTTONUP {
+                tray_menu(hwnd);
+            }
+            return 0;
+        }
         WM_MOVING | WM_EXITSIZEMOVE => { save_geometry(hwnd); return 0; }
-        WM_DESTROY => { PostQuitMessage(0); return 0; }
+        WM_CLOSE => {
+            // closing the window keeps the session alive in the tray; end it from the tray menu
+            save_geometry(hwnd);
+            ShowWindow(hwnd, SW_HIDE);
+            return 0;
+        }
+        WM_QUIT_AGENT => {
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        WM_DESTROY => {
+            tray_remove(hwnd);
+            stop_pi();
+            PostQuitMessage(0);
+            return 0;
+        }
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wp, lp)
@@ -2137,6 +2253,7 @@ unsafe fn register_wide(class_name: &str) -> Vec<u16> {
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        TASKBAR_MSG.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Relaxed);
         let class = register_wide("WinRustAgent");
         let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(WS_EX_APPWINDOW, class.as_ptr(), wide("WinRust Agent").as_ptr(), style,
