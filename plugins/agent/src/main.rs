@@ -22,6 +22,9 @@
 #[macro_use]
 extern crate winrust_common;
 
+mod markdown;
+use markdown::{LineKind, MdLine, RunKind, SChar};
+
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{BufRead, Write};
@@ -75,6 +78,13 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static FONT_UI: AtomicIsize = AtomicIsize::new(0);
 static FONT_SMALL: AtomicIsize = AtomicIsize::new(0);
 static FONT_GLYPH: AtomicIsize = AtomicIsize::new(0);
+static FONT_BOLD: AtomicIsize = AtomicIsize::new(0);
+static FONT_ITALIC: AtomicIsize = AtomicIsize::new(0);
+static FONT_BOLD_ITALIC: AtomicIsize = AtomicIsize::new(0);
+static FONT_MONO: AtomicIsize = AtomicIsize::new(0);
+static FONT_H1: AtomicIsize = AtomicIsize::new(0);
+static FONT_H2: AtomicIsize = AtomicIsize::new(0);
+static FONT_H3: AtomicIsize = AtomicIsize::new(0);
 static HOT_TITLE: AtomicIsize = AtomicIsize::new(0); // hover bits: 0 min, 1 max, 2 close
 static BRUSH_INPUT: AtomicIsize = AtomicIsize::new(0);
 
@@ -117,13 +127,38 @@ fn selection_text(chat: &Chat) -> String {
     let Some((lo, hi)) = sel_range(chat) else { return String::new(); };
     let mut out = String::new();
     for bi in lo.block..=hi.block {
-        let Some(b) = chat.blocks.get(bi) else { continue; };
-        let chars: Vec<char> = b.text.chars().collect();
-        let s = if bi == lo.block { lo.ch.min(chars.len()) } else { 0 };
-        let e = if bi == hi.block { hi.ch.min(chars.len()) } else { chars.len() };
-        if s < e {
+        let (Some(g), Some(b)) = (chat.geom.get(bi), chat.blocks.get(bi)) else { continue; };
+        let block_len = b.text.chars().count();
+        let s_ch = if bi == lo.block { lo.ch.min(block_len) } else { 0 };
+        let e_ch = if bi == hi.block { hi.ch.min(block_len) } else { block_len };
+        let mut block_out = String::new();
+        let mut wrote_line = false;
+        let mut prev_hard = false;
+        for l in &g.lines {
+            let chars: Vec<char> = l.text.chars().collect();
+            let mut piece = String::new();
+            let mut any = false;
+            if chars.is_empty() {
+                if l.src_pos >= s_ch && l.src_pos < e_ch { any = true; }
+            } else {
+                for (ch, r) in chars.iter().zip(l.raw.iter()) {
+                    let in_lo = bi > lo.block || *r >= s_ch;
+                    let in_hi = bi < hi.block || *r < e_ch;
+                    if in_lo && in_hi {
+                        piece.push(*ch);
+                        any = true;
+                    }
+                }
+            }
+            if !any { continue; }
+            if wrote_line && prev_hard { block_out.push('\n'); }
+            block_out.push_str(&piece);
+            wrote_line = true;
+            prev_hard = l.hard;
+        }
+        if !block_out.is_empty() {
             if !out.is_empty() { out.push_str("\n\n"); }
-            out.extend(&chars[s..e]);
+            out.push_str(&block_out);
         }
     }
     out
@@ -336,10 +371,23 @@ unsafe fn apply_theme(hwnd: HWND) {
         st::Style::Win98 => wide("Tahoma"),
         _ => wide("Segoe UI"),
     };
-    let ui = CreateFontW(-13, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, face.as_ptr());
-    let small = CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, face.as_ptr());
-    for f in [FONT_UI.swap(ui as isize, Relaxed), FONT_SMALL.swap(small as isize, Relaxed)] {
-        if f != 0 { DeleteObject(f as HGDIOBJ); }
+    let mono_face = wide("Consolas");
+    let mkf = |h: i32, weight: i32, italic: u32, f: &[u16]| CreateFontW(-h, 0, 0, 0, weight, italic, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, f.as_ptr());
+    let ui = mkf(13, 400, 0, &face);
+    let small = mkf(11, 400, 0, &face);
+    let bold = mkf(13, 700, 0, &face);
+    let italic = mkf(13, 400, 1, &face);
+    let bold_italic = mkf(13, 700, 1, &face);
+    let mono = mkf(12, 400, 0, &mono_face);
+    let h1 = mkf(20, 700, 0, &face);
+    let h2 = mkf(17, 700, 0, &face);
+    let h3 = mkf(14, 700, 0, &face);
+    for (slot, f) in [
+        (&FONT_UI, ui), (&FONT_SMALL, small), (&FONT_BOLD, bold), (&FONT_ITALIC, italic),
+        (&FONT_BOLD_ITALIC, bold_italic), (&FONT_MONO, mono), (&FONT_H1, h1), (&FONT_H2, h2), (&FONT_H3, h3),
+    ] {
+        let oldf = slot.swap(f as isize, Relaxed);
+        if oldf != 0 { DeleteObject(oldf as HGDIOBJ); }
     }
     let gface = wide("Segoe MDL2 Assets");
     let glyph = CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, gface.as_ptr());
@@ -368,89 +416,68 @@ unsafe fn apply_theme(hwnd: HWND) {
 const HEAD_GAP: i32 = 14; // between blocks
 const LABEL_H: i32 = 16;
 
-#[derive(Clone)]
-struct WrappedLine { text: String, start: usize, end: usize, xs: Vec<i32> }
+fn run_font(kind: RunKind) -> HFONT {
+    let f = match kind {
+        RunKind::Bold => font_handle(&FONT_BOLD),
+        RunKind::Italic => font_handle(&FONT_ITALIC),
+        RunKind::BoldItalic => font_handle(&FONT_BOLD_ITALIC),
+        RunKind::Code | RunKind::CodeBlock => font_handle(&FONT_MONO),
+        RunKind::H1 => font_handle(&FONT_H1),
+        RunKind::H2 => font_handle(&FONT_H2),
+        RunKind::H3 => font_handle(&FONT_H3),
+        RunKind::Small => font_handle(&FONT_SMALL),
+        _ => font_handle(&FONT_UI),
+    };
+    if f.is_null() { font_handle(&FONT_UI) } else { f }
+}
+
+fn run_fg(kind: RunKind, err: Option<u32>) -> u32 {
+    let p = pal();
+    match kind {
+        RunKind::Quote | RunKind::Bullet | RunKind::Small => p.dim,
+        RunKind::Link => p.accent,
+        RunKind::Code | RunKind::CodeBlock => p.text,
+        _ => err.unwrap_or(p.text),
+    }
+}
 
 #[derive(Clone)]
-struct LineGeom { x: i32, y: i32, h: i32, start: usize, end: usize, ws: Vec<i32> }
+struct StyleRun { kind: RunKind, text: String }
+
+#[derive(Clone)]
+struct WrappedLine {
+    runs: Vec<StyleRun>,
+    text: String,
+    raw: Vec<usize>,
+    xs: Vec<i32>,
+    line_h: i32,
+    kind: LineKind,
+    hard: bool,
+    src_pos: usize,
+}
+
+#[derive(Clone)]
+struct LineGeom {
+    x: i32, y: i32, h: i32,
+    raw: Vec<usize>, ws: Vec<i32>, text: String,
+    hard: bool, src_pos: usize,
+}
 
 struct BlockGeom { top: i32, bottom: i32, label_h: i32, lines: Vec<LineGeom> }
 
-struct BlockPrep { label: Option<String>, label_color: u32, is_tool: bool, color: u32, label_h: i32, line_h: i32, lines: Vec<WrappedLine>, height: i32 }
+struct BlockPrep {
+    label: Option<String>,
+    label_color: u32,
+    err_color: Option<u32>,
+    label_h: i32,
+    lines: Vec<WrappedLine>,
+    height: i32,
+}
 
 fn fmt_tokens(n: u64) -> String {
     if n >= 1_000_000 { format!("{:.2}M", n as f64 / 1_000_000.0) }
     else if n >= 1000 { format!("{:.1}k", n as f64 / 1000.0) }
     else { format!("{n}") }
-}
-
-// word-wrap with GDI metrics; returns lines + per-character prefix widths for selection/hit-testing
-unsafe fn wrap_lines(dc: HDC, font: HFONT, text: &str, max_w: i32) -> (Vec<WrappedLine>, i32) {
-    let old = SelectObject(dc, font as HGDIOBJ);
-    let mut tm: TEXTMETRICW = std::mem::zeroed();
-    GetTextMetricsW(dc, &mut tm);
-    let line_h = (tm.tmHeight + tm.tmExternalLeading).max(1);
-    let chars: Vec<char> = text.chars().collect();
-    let mut lines: Vec<WrappedLine> = Vec::new();
-    let mut p_start = 0usize;
-    loop {
-        let p_end = chars[p_start..].iter().position(|&c| c == '\n').map(|i| p_start + i).unwrap_or(chars.len());
-        let mut i = p_start;
-        if i == p_end {
-            lines.push(WrappedLine { text: String::new(), start: p_start, end: p_end, xs: vec![0] });
-        }
-        while i < p_end {
-            let rest: String = chars[i..p_end].iter().collect();
-            let u: Vec<u16> = rest.encode_utf16().collect();
-            let mut fit = 0i32;
-            let mut sz: SIZE = std::mem::zeroed();
-            GetTextExtentExPointW(dc, u.as_ptr(), u.len() as i32, max_w.max(10), &mut fit, null_mut(), &mut sz);
-            let fit_u16 = fit.max(0) as usize;
-            let mut u16c = 0usize;
-            let mut chc = 0usize;
-            for &c in &chars[i..p_end] {
-                let l = c.len_utf16();
-                if u16c + l > fit_u16 { break; }
-                u16c += l;
-                chc += 1;
-            }
-            let remaining = p_end - i;
-            let take_end = if chc >= remaining {
-                p_end
-            } else if chc == 0 {
-                i + 1
-            } else {
-                let mut brk = None;
-                for k in (1..=chc).rev() {
-                    let c = chars[i + k - 1];
-                    if c == ' ' || c == '\t' { brk = Some(i + k); break; }
-                }
-                brk.unwrap_or(i + chc)
-            };
-            let line_str: String = chars[i..take_end].iter().collect();
-            let lu: Vec<u16> = line_str.encode_utf16().collect();
-            let mut dx = vec![0i32; lu.len()];
-            let mut fit2 = 0i32;
-            let mut sz2: SIZE = std::mem::zeroed();
-            GetTextExtentExPointW(dc, lu.as_ptr(), lu.len() as i32, i32::MAX / 2, &mut fit2, dx.as_mut_ptr(), &mut sz2);
-            let mut xs: Vec<i32> = Vec::with_capacity(line_str.chars().count() + 1);
-            xs.push(0);
-            let mut uidx = 0usize;
-            for c in line_str.chars() {
-                uidx += c.len_utf16();
-                let w = if uidx >= 1 && uidx <= dx.len() { dx[uidx - 1] } else { *xs.last().unwrap() };
-                xs.push(w);
-            }
-            lines.push(WrappedLine { text: line_str, start: i, end: take_end, xs });
-            i = take_end;
-            while i < p_end && chars[i] == ' ' { i += 1; }
-        }
-        if p_end >= chars.len() { break; }
-        p_start = p_end + 1;
-        if p_start >= chars.len() { break; }
-    }
-    SelectObject(dc, old);
-    (lines, line_h)
 }
 
 unsafe fn draw_label(dc: HDC, font: HFONT, color: u32, text: &str, x: i32, y: i32, width: i32, height: i32) {
@@ -464,14 +491,132 @@ unsafe fn draw_label(dc: HDC, font: HFONT, color: u32, text: &str, x: i32, y: i3
     SelectObject(dc, old);
 }
 
-unsafe fn draw_line(dc: HDC, font: HFONT, color: u32, text: &str, x: i32, y: i32) {
-    if text.is_empty() { return; }
+unsafe fn line_height(dc: HDC, font: HFONT) -> i32 {
+    if font.is_null() { return 16; }
     let old = SelectObject(dc, font as HGDIOBJ);
-    SetTextColor(dc, color);
-    SetBkMode(dc, TRANSPARENT as i32);
-    let w: Vec<u16> = text.encode_utf16().collect();
-    TextOutW(dc, x, y, w.as_ptr(), w.len() as i32);
+    let mut tm: TEXTMETRICW = std::mem::zeroed();
+    GetTextMetricsW(dc, &mut tm);
     SelectObject(dc, old);
+    (tm.tmHeight + tm.tmExternalLeading).max(1)
+}
+
+unsafe fn measure_span(dc: HDC, chars: &[SChar]) -> i32 {
+    let mut total = 0i32;
+    let mut i = 0usize;
+    let mut prev: HGDIOBJ = null_mut();
+    let mut have = false;
+    while i < chars.len() {
+        let k = chars[i].kind;
+        let mut j = i;
+        let mut text = String::new();
+        while j < chars.len() && chars[j].kind == k { text.push(chars[j].ch); j += 1; }
+        let f = run_font(k) as HGDIOBJ;
+        if !have { prev = SelectObject(dc, f); have = true; } else { SelectObject(dc, f); }
+        let w: Vec<u16> = text.encode_utf16().collect();
+        let mut sz: SIZE = std::mem::zeroed();
+        GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut sz);
+        total += sz.cx;
+        i = j;
+    }
+    if have { SelectObject(dc, prev); }
+    total
+}
+
+unsafe fn make_wrapped_line(dc: HDC, slice: &[SChar], kind: LineKind, hard: bool, src_pos: usize) -> WrappedLine {
+    let mut runs: Vec<StyleRun> = Vec::new();
+    let mut raw: Vec<usize> = Vec::with_capacity(slice.len());
+    let mut text = String::new();
+    let mut xs: Vec<i32> = Vec::with_capacity(slice.len() + 1);
+    xs.push(0);
+    let mut i = 0usize;
+    while i < slice.len() {
+        let k = slice[i].kind;
+        let mut j = i;
+        let mut seg = String::new();
+        while j < slice.len() && slice[j].kind == k {
+            seg.push(slice[j].ch);
+            raw.push(slice[j].raw);
+            j += 1;
+        }
+        let font = run_font(k);
+        let prev = SelectObject(dc, font as HGDIOBJ);
+        let w: Vec<u16> = seg.encode_utf16().collect();
+        let mut dx = vec![0i32; w.len()];
+        let mut fit = 0i32;
+        let mut sz: SIZE = std::mem::zeroed();
+        GetTextExtentExPointW(dc, w.as_ptr(), w.len() as i32, i32::MAX / 2, &mut fit, dx.as_mut_ptr(), &mut sz);
+        SelectObject(dc, prev);
+        let base = *xs.last().unwrap();
+        let mut uidx = 0usize;
+        for c in seg.chars() {
+            uidx += c.len_utf16();
+            let px = if uidx >= 1 && uidx <= dx.len() { dx[uidx - 1] } else { 0 };
+            xs.push(base + px);
+        }
+        text.push_str(&seg);
+        runs.push(StyleRun { kind: k, text: seg });
+        i = j;
+    }
+    let mut lh = 0;
+    for r in &runs { lh = lh.max(line_height(dc, run_font(r.kind))); }
+    if lh == 0 {
+        let k = match kind { LineKind::CodeBlock => RunKind::CodeBlock, LineKind::Quote => RunKind::Quote, _ => RunKind::Text };
+        lh = line_height(dc, run_font(k));
+    }
+    WrappedLine { runs, text, raw, xs, line_h: lh.max(4), kind, hard, src_pos }
+}
+
+unsafe fn wrap_md_line(dc: HDC, md: &MdLine, width: i32, out: &mut Vec<WrappedLine>) {
+    if md.kind == LineKind::Rule {
+        out.push(WrappedLine { runs: Vec::new(), text: String::new(), raw: Vec::new(), xs: vec![0], line_h: 12, kind: LineKind::Rule, hard: true, src_pos: md.src_pos });
+        return;
+    }
+    let indent = if md.kind == LineKind::Quote { 10 } else { 0 };
+    let avail = (width - indent).max(20);
+    let chars = &md.chars;
+    let n = chars.len();
+    if n == 0 {
+        let k = match md.kind { LineKind::CodeBlock => RunKind::CodeBlock, LineKind::Quote => RunKind::Quote, _ => RunKind::Text };
+        let f = run_font(k);
+        out.push(WrappedLine { runs: Vec::new(), text: String::new(), raw: Vec::new(), xs: vec![0], line_h: line_height(dc, f).max(4), kind: md.kind, hard: true, src_pos: md.src_pos });
+        return;
+    }
+    let code = md.kind == LineKind::CodeBlock;
+    let mut i = 0usize;
+    while i < n {
+        let rest = n - i;
+        let mut fit = rest;
+        if measure_span(dc, &chars[i..]) > avail {
+            let mut lo = 1usize;
+            let mut hi = rest;
+            while lo < hi {
+                let mid = (lo + hi + 1) / 2;
+                if measure_span(dc, &chars[i..i + mid]) <= avail { lo = mid; } else { hi = mid - 1; }
+            }
+            fit = lo.max(1);
+        }
+        if fit >= rest {
+            out.push(make_wrapped_line(dc, &chars[i..n], md.kind, true, md.src_pos));
+            break;
+        }
+        if code {
+            let take = fit;
+            let hard = i + take >= n;
+            out.push(make_wrapped_line(dc, &chars[i..i + take], md.kind, hard, md.src_pos));
+            i += take;
+        } else {
+            let mut brk = None;
+            for k in (0..fit).rev() {
+                if chars[i + k].ch == ' ' || chars[i + k].ch == '\t' { brk = Some(k + 1); break; }
+            }
+            let take = brk.unwrap_or(fit);
+            let mut next = i + take;
+            while next < n && chars[next].ch == ' ' { next += 1; }
+            let hard = next >= n;
+            out.push(make_wrapped_line(dc, &chars[i..i + take], md.kind, hard, md.src_pos));
+            i = next;
+        }
+    }
 }
 
 fn hit_test(chat: &Chat, pt: POINT) -> Option<SelPos> {
@@ -483,11 +628,14 @@ fn hit_test(chat: &Chat, pt: POINT) -> Option<SelPos> {
         if pt.y < g.bottom || is_last {
             if pt.y <= g.top { return Some(SelPos { block: bi, ch: 0 }); }
             if pt.y >= g.bottom { return Some(SelPos { block: bi, ch: end_of(bi) }); }
-            if pt.y < g.top + g.label_h { return Some(SelPos { block: bi, ch: 0 }); }
+            if g.label_h > 0 && pt.y < g.top + g.label_h { return Some(SelPos { block: bi, ch: 0 }); }
             for l in &g.lines {
                 if pt.y < l.y + l.h {
+                    let len = l.raw.len();
+                    if len == 0 {
+                        return Some(SelPos { block: bi, ch: l.src_pos.min(end_of(bi)) });
+                    }
                     let rel = (pt.x - l.x).max(0);
-                    let len = l.end.saturating_sub(l.start);
                     let mut k = 0usize;
                     while k < len && k + 1 < l.ws.len() && l.ws[k + 1] <= rel { k += 1; }
                     if k < len && k + 1 < l.ws.len() && l.ws[k + 1] > l.ws[k] {
@@ -495,8 +643,10 @@ fn hit_test(chat: &Chat, pt: POINT) -> Option<SelPos> {
                         let dr = l.ws[k + 1] - rel;
                         if dr < dl { k += 1; }
                     }
-                    if k > len { k = len; }
-                    return Some(SelPos { block: bi, ch: l.start + k });
+                    let ch = if k == 0 { l.raw[0] }
+                        else if k >= len { l.raw[len - 1] + 1 }
+                        else { (l.raw[k - 1] + 1).min(l.raw[k]) };
+                    return Some(SelPos { block: bi, ch });
                 }
             }
             return Some(SelPos { block: bi, ch: end_of(bi) });
@@ -542,7 +692,7 @@ unsafe fn paint_window(hwnd: HWND) {
             if !status.is_empty() { status.push_str(" · "); }
             status.push_str(&st_model);
         }
-        let max_status = (right_limit - 14 - 120).max(0); // keep room for the title
+        let max_status = (right_limit - 14 - 120).max(0);
         if !status.is_empty() && max_status > 40 {
             let oldf = SelectObject(mem, small as HGDIOBJ);
             SetTextColor(mem, p.dim);
@@ -566,7 +716,6 @@ unsafe fn paint_window(hwnd: HWND) {
         SelectObject(mem, oldf);
     }
 
-    let ui = font_handle(&FONT_UI);
     let small = font_handle(&FONT_SMALL);
     let pad_in = 14;
     let text_w = (lay.conv.right - lay.conv.left - 2 * pad_in - 10).max(60);
@@ -574,19 +723,27 @@ unsafe fn paint_window(hwnd: HWND) {
     let mut chat = CHAT.lock().unwrap();
     chat.width = text_w;
 
-    // one wrapping pass per block: heights, highlight spans and hit-testing all share this layout
+    // parse markdown and wrap every block: heights, highlight spans and hit-testing share this layout
     let mut preps: Vec<BlockPrep> = Vec::with_capacity(chat.blocks.len());
     for b in &chat.blocks {
-        let (label, label_color, is_tool, color) = match b.role {
-            Role::You => (Some(t!("Вы", "You", ja: "あなた", pt: "Você", zh: "你").to_string()), p.accent, false, p.text),
-            Role::Agent => (Some(t!("Агент", "Agent", ja: "エージェント", pt: "Agente", zh: "助手").to_string()), p.accent, false, p.text),
-            Role::Tool => (None, p.dim, true, p.dim),
-            Role::Error => (Some("!".to_string()), rgb(255, 99, 88), false, rgb(255, 120, 110)),
+        let (label, label_color, is_tool, err_color) = match b.role {
+            Role::You => (Some(t!("Вы", "You", ja: "あなた", pt: "Você", zh: "你").to_string()), p.accent, false, None),
+            Role::Agent => (Some(t!("Агент", "Agent", ja: "エージェント", pt: "Agente", zh: "助手").to_string()), p.accent, false, None),
+            Role::Tool => (None, p.dim, true, None),
+            Role::Error => (Some("!".to_string()), rgb(255, 99, 88), false, Some(rgb(255, 120, 110))),
         };
-        let (lines, line_h) = wrap_lines(mem, if is_tool { small } else { ui }, &b.text, text_w);
+        let md_lines = if is_tool {
+            markdown::parse_plain(&b.text, RunKind::Small, LineKind::Normal)
+        } else {
+            markdown::parse_markdown(&b.text)
+        };
+        let mut wlines: Vec<WrappedLine> = Vec::new();
+        for ml in &md_lines {
+            wrap_md_line(mem, ml, text_w, &mut wlines);
+        }
         let label_h = if is_tool { 0 } else { LABEL_H };
-        let height = label_h + lines.len() as i32 * line_h;
-        preps.push(BlockPrep { label, label_color, is_tool, color, label_h, line_h, lines, height });
+        let height = label_h + wlines.iter().map(|l| l.line_h).sum::<i32>();
+        preps.push(BlockPrep { label, label_color, err_color, label_h, lines: wlines, height });
     }
     let total = pad_in + preps.iter().map(|b| b.height + HEAD_GAP).sum::<i32>() + pad_in;
     let view_h = lay.conv.bottom - lay.conv.top;
@@ -601,54 +758,114 @@ unsafe fn paint_window(hwnd: HWND) {
     let rgn = CreateRectRgn(lay.conv.left, lay.conv.top, lay.conv.right, lay.conv.bottom);
     SelectClipRgn(mem, rgn);
     let hl_brush = CreateSolidBrush(mix(p.bg, p.accent, 0.32));
+    let code_bg = CreateSolidBrush(mix(p.bg, p.text, 0.06));
+    let inline_bg = CreateSolidBrush(mix(p.bg, p.text, 0.12));
+    let quote_bar = CreateSolidBrush(mix(p.bg, p.accent, 0.55));
+    let rule_brush = CreateSolidBrush(p.line);
+    let link_ul = CreateSolidBrush(p.accent);
 
     let mut geom: Vec<BlockGeom> = Vec::with_capacity(preps.len());
     let mut y = lay.conv.top + pad_in - scroll;
     for (bi, prep) in preps.iter().enumerate() {
         let top = y;
         let mut bgeom = BlockGeom { top, bottom: top + prep.height, label_h: prep.label_h, lines: Vec::new() };
-        let visible = top + prep.height > lay.conv.top && top < lay.conv.bottom;
-        if visible {
+        if top + prep.height > lay.conv.top && top < lay.conv.bottom {
             if let Some(lbl) = &prep.label {
                 draw_label(mem, small, prep.label_color, lbl, lay.conv.left + pad_in, top, text_w, prep.label_h);
             }
         }
-        let lx = lay.conv.left + pad_in;
         let mut ly = top + prep.label_h;
-        for ln in &prep.lines {
-            let mut span: Option<(i32, i32)> = None;
+        for wl in &prep.lines {
+            let indent = if wl.kind == LineKind::Quote { 10 } else { 0 };
+            let lx = lay.conv.left + pad_in + indent;
+            let visible = ly + wl.line_h > lay.conv.top && ly < lay.conv.bottom;
+            if visible {
+                if wl.kind == LineKind::CodeBlock {
+                    let bgr = RECT { left: lay.conv.left + pad_in - 4, top: ly, right: lay.conv.right - 6, bottom: ly + wl.line_h };
+                    FillRect(mem, &bgr, code_bg);
+                } else if wl.kind == LineKind::Quote {
+                    let bgr = RECT { left: lx - 7, top: ly + 1, right: lx - 4, bottom: ly + wl.line_h - 1 };
+                    FillRect(mem, &bgr, quote_bar);
+                } else if wl.kind == LineKind::Rule {
+                    let rr = RECT { left: lx, top: ly + wl.line_h / 2, right: lay.conv.right - pad_in, bottom: ly + wl.line_h / 2 + 1 };
+                    FillRect(mem, &rr, rule_brush);
+                }
+                if wl.kind != LineKind::Rule {
+                    let mut ci = 0usize;
+                    for r in &wl.runs {
+                        let nch = r.text.chars().count();
+                        if r.kind == RunKind::Code && nch > 0 {
+                            let xa = lx + wl.xs[ci];
+                            let xb = lx + wl.xs[ci + nch];
+                            let r2 = RECT { left: xa - 1, top: ly + 1, right: xb + 1, bottom: ly + wl.line_h - 1 };
+                            FillRect(mem, &r2, inline_bg);
+                        }
+                        ci += nch;
+                    }
+                }
+            }
+            let mut sel_span: Option<(usize, usize)> = None;
             if let Some((lo, hi)) = sel {
                 if bi >= lo.block && bi <= hi.block {
                     let s_ch = if bi == lo.block { lo.ch } else { 0 };
                     let e_ch = if bi == hi.block { hi.ch } else { usize::MAX };
-                    let a = ln.start.max(s_ch);
-                    let b = ln.end.min(e_ch);
-                    if a < b {
-                        let la = a - ln.start;
-                        let lb = b - ln.start;
-                        if la < ln.xs.len() && lb < ln.xs.len() {
-                            span = Some((lx + ln.xs[la], lx + ln.xs[lb]));
+                    let mut a: Option<usize> = None;
+                    let mut b = 0usize;
+                    for (ci, r) in wl.raw.iter().enumerate() {
+                        if *r >= s_ch && *r < e_ch {
+                            if a.is_none() { a = Some(ci); }
+                            b = ci + 1;
                         }
+                    }
+                    if let Some(a) = a {
+                        if b > a { sel_span = Some((a, b)); }
                     }
                 }
             }
             if visible {
-                if let Some((xa, xb)) = span {
-                    if xb > xa {
-                        let hr = RECT { left: xa, top: ly, right: xb, bottom: ly + prep.line_h };
-                        FillRect(mem, &hr, hl_brush);
+                if let Some((a, b)) = sel_span {
+                    let r = RECT { left: lx + wl.xs[a], top: ly, right: lx + wl.xs[b], bottom: ly + wl.line_h };
+                    FillRect(mem, &r, hl_brush);
+                }
+                if wl.kind != LineKind::Rule {
+                    let mut ci = 0usize;
+                    for r in &wl.runs {
+                        let nch = r.text.chars().count();
+                        if nch > 0 {
+                            let rx = lx + wl.xs[ci];
+                            let fg = run_fg(r.kind, prep.err_color);
+                            let font = run_font(r.kind);
+                            let oldf = SelectObject(mem, font as HGDIOBJ);
+                            SetTextColor(mem, fg);
+                            SetBkMode(mem, TRANSPARENT as i32);
+                            let w: Vec<u16> = r.text.encode_utf16().collect();
+                            TextOutW(mem, rx, ly, w.as_ptr(), w.len() as i32);
+                            SelectObject(mem, oldf);
+                            if r.kind == RunKind::Link {
+                                let ux = RECT { left: rx, top: ly + wl.line_h - 2, right: lx + wl.xs[ci + nch], bottom: ly + wl.line_h - 1 };
+                                FillRect(mem, &ux, link_ul);
+                            }
+                        }
+                        ci += nch;
                     }
                 }
-                draw_line(mem, if prep.is_tool { small } else { ui }, prep.color, &ln.text, lx, ly);
             }
-            bgeom.lines.push(LineGeom { x: lx, y: ly, h: prep.line_h, start: ln.start, end: ln.end, ws: ln.xs.clone() });
-            ly += prep.line_h;
+            bgeom.lines.push(LineGeom {
+                x: lx, y: ly, h: wl.line_h, raw: wl.raw.clone(), ws: wl.xs.clone(),
+                text: wl.text.clone(), hard: wl.hard, src_pos: wl.src_pos,
+            });
+            ly += wl.line_h;
         }
         geom.push(bgeom);
         y += prep.height + HEAD_GAP;
     }
     chat.geom = geom;
     DeleteObject(hl_brush as HGDIOBJ);
+    DeleteObject(code_bg as HGDIOBJ);
+    DeleteObject(inline_bg as HGDIOBJ);
+    DeleteObject(quote_bar as HGDIOBJ);
+    DeleteObject(rule_brush as HGDIOBJ);
+    DeleteObject(link_ul as HGDIOBJ);
     RestoreDC(mem, saved_dc);
     DeleteObject(rgn as HGDIOBJ);
     drop(chat);
