@@ -42,21 +42,26 @@ use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, O
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
-use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+use windows_sys::Win32::System::Threading::{CreateMutexW, OpenProcess, TerminateProcess, PROCESS_TERMINATE};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED, ODT_BUTTON, SetWindowTheme, WM_MOUSELEAVE};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, MOD_WIN, VK_CONTROL, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT};
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, MOD_WIN, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, SetWindowSubclass, Shell_NotifyIconW, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use winrust_common::style::{self as st, mix, pal, rgb};
 
 const WM_PI_EVENT: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
 const WM_QUIT_AGENT: u32 = WM_APP + 3;
+const WM_SHOW_AGENT: u32 = WM_APP + 4;
 const TRAY_UID: u32 = 1;
 const TRAY_TIMER: usize = 98;
 const TRAY_CMD_OPEN: i32 = 1;
 const TRAY_CMD_CLOSE: i32 = 2;
+const TRAY_CMD_NEW: i32 = 3;
+const TRAY_CMD_STOP: i32 = 4;
+const TRAY_CMD_SETTINGS: i32 = 5;
+const TOAST_TIMER: usize = 77;
 const K_AGENT_START: usize = 2;
 const K_DELTA: usize = 3;
 const K_TOOL_START: usize = 4;
@@ -66,6 +71,9 @@ const K_ERROR: usize = 7;
 const K_HISTORY: usize = 8;
 const K_STATE: usize = 9;
 const K_MODELS: usize = 10;
+const K_THINKING_DELTA: usize = 11;
+const K_FORKS: usize = 12;
+const K_FORKED: usize = 13;
 
 const HOTKEY_ID: i32 = 1;
 const TITLE_H: i32 = 34;
@@ -75,6 +83,9 @@ const ID_MIN: i32 = 105;
 const ID_MAX: i32 = 106;
 const ID_CLOSE: i32 = 107;
 const ID_SETTINGS: i32 = 108;
+const ID_SESSIONS: i32 = 109;
+const ID_MODEL_SEARCH: i32 = 110;
+const SESSION_ROW_H: i32 = 56;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ID_INPUT: i32 = 101;
 const ID_SEND: i32 = 102;
@@ -82,6 +93,8 @@ const ID_NEW: i32 = 103;
 const ID_RETRY: i32 = 104;
 
 const SEP: char = '\u{1f}';
+const TOOL_COLLAPSE_CHARS: usize = 1800;
+const TOOL_FULL_CAP: usize = 50000;
 
 static PI_IN: Mutex<Option<std::process::ChildStdin>> = Mutex::new(None);
 // pi events waiting for the UI thread; WM_PI_EVENT is just the wake-up signal
@@ -90,6 +103,9 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ADDED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
 static PI_PID: AtomicU32 = AtomicU32::new(0);
+static TRAY_UNREAD: AtomicBool = AtomicBool::new(false);
+static TOAST_HWND: AtomicIsize = AtomicIsize::new(0);
+static TOAST_MSG: Mutex<String> = Mutex::new(String::new());
 
 static FONT_UI: AtomicIsize = AtomicIsize::new(0);
 static FONT_SMALL: AtomicIsize = AtomicIsize::new(0);
@@ -108,9 +124,9 @@ static FONT_ICON: AtomicIsize = AtomicIsize::new(0);
 static BRUSH_INPUT: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, PartialEq)]
-enum Role { You, Agent, Tool, Error }
+enum Role { You, Agent, Tool, Error, Thinking }
 
-struct Block { role: Role, text: String, id: String }
+struct Block { role: Role, text: String, id: String, expanded: bool }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SelPos { block: usize, ch: usize } // ch is a char boundary within the block's text
@@ -139,11 +155,13 @@ struct Status {
     provider: String,
     ctx: u64,
     win: u64,
+    session_file: String,
 }
 
 // model / context window readout, filled from pi's get_state
 static STATUS: Mutex<Status> = Mutex::new(Status {
     model_name: String::new(), model_id: String::new(), provider: String::new(), ctx: 0, win: 0,
+    session_file: String::new(),
 });
 
 #[derive(Clone)]
@@ -157,6 +175,13 @@ struct ModelInfo {
 // available models from pi's get_available_models, for the settings model picker
 static MODELS: Mutex<Vec<ModelInfo>> = Mutex::new(Vec::new());
 static MODEL_SCROLL: Mutex<i32> = Mutex::new(0);
+static MODEL_QUERY: Mutex<String> = Mutex::new(String::new());
+static RECENT_MODELS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static SET_FOCUS: AtomicIsize = AtomicIsize::new(-1);
+static SESSION_SCROLL: Mutex<i32> = Mutex::new(0);
+static HOT_SESSION: AtomicIsize = AtomicIsize::new(-1);
+static FORK_MSGS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static DELETE_SESSION: Mutex<Option<String>> = Mutex::new(None);
 
 fn sel_range(chat: &Chat) -> Option<(SelPos, SelPos)> {
     let (a, b) = (chat.sel_anchor?, chat.sel_focus?);
@@ -298,11 +323,13 @@ fn start_pi() {
             match ty {
                 "agent_start" => post_event(K_AGENT_START, String::new()),
                 "message_update" => {
-                    // the live stream: assistantMessageEvent.type text_delta carries the chunk in "delta"
+                    // the live stream: assistantMessageEvent.type text_delta/thinking_delta carries the chunk in "delta"
                     let ae = v.get("assistantMessageEvent");
-                    if ae.and_then(|a| a.get("type")).and_then(|x| x.as_str()) == Some("text_delta") {
-                        let t = ae.and_then(|a| a.get("delta")).and_then(|x| x.as_str()).unwrap_or("");
-                        if !t.is_empty() { post_event(K_DELTA, t.to_string()); }
+                    let kind = ae.and_then(|a| a.get("type")).and_then(|x| x.as_str());
+                    let delta = ae.and_then(|a| a.get("delta")).and_then(|x| x.as_str()).unwrap_or("");
+                    if !delta.is_empty() {
+                        if kind == Some("text_delta") { post_event(K_DELTA, delta.to_string()); }
+                        else if kind == Some("thinking_delta") { post_event(K_THINKING_DELTA, delta.to_string()); }
                     }
                 }
                 "text_delta" => {
@@ -313,6 +340,13 @@ fn start_pi() {
                         .unwrap_or("");
                     if !t.is_empty() { post_event(K_DELTA, t.to_string()); }
                 }
+                "thinking_delta" => {
+                    let t = v.get("data").and_then(|d| d.get("text").or_else(|| d.get("delta")).and_then(|x| x.as_str()))
+                        .or_else(|| v.get("data").and_then(|d| d.as_str()))
+                        .or_else(|| v.get("text").and_then(|x| x.as_str()))
+                        .unwrap_or("");
+                    if !t.is_empty() { post_event(K_THINKING_DELTA, t.to_string()); }
+                }
                 "tool_execution_start" => {
                     let id = v.get("toolCallId").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let name = v.get("toolName").and_then(|x| x.as_str()).unwrap_or("tool");
@@ -322,7 +356,7 @@ fn start_pi() {
                 "tool_execution_end" => {
                     let id = v.get("toolCallId").and_then(|x| x.as_str()).unwrap_or("").to_string();
                     let err = v.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
-                    let text = truncate(&result_text(v.get("result").unwrap_or(&serde_json::Value::Null)), 1500);
+                    let text = truncate(&result_text(v.get("result").unwrap_or(&serde_json::Value::Null)), TOOL_FULL_CAP);
                     post_event(K_TOOL_END, format!("{id}{SEP}{err}{SEP}{text}"));
                 }
                 "response" => {
@@ -344,6 +378,48 @@ fn start_pi() {
                             let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("failed");
                             post_event(K_ERROR, format!("set_model: {e}"));
                         }
+                        Some("get_fork_messages") if ok => {
+                            if let Some(d) = v.get("data") { post_event(K_FORKS, d.to_string()); }
+                        }
+                        Some("switch_session") if ok => {
+                            let cancelled = v.get("data").and_then(|d| d.get("cancelled")).and_then(|x| x.as_bool()).unwrap_or(false);
+                            if cancelled {
+                                post_event(K_ERROR, t!("переключение отменено", "switch cancelled").to_string());
+                            } else {
+                                send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
+                                send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_messages" }).to_string());
+                                send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_fork_messages" }).to_string());
+                            }
+                        }
+                        Some("switch_session") => {
+                            let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("failed");
+                            post_event(K_ERROR, format!("switch_session: {e}"));
+                        }
+                        Some("new_session") if ok => {
+                            let old = DELETE_SESSION.lock().unwrap().take();
+                            if let Some(p) = old {
+                                let _ = std::fs::remove_file(&p);
+                                let _ = std::fs::remove_file(format!("{p}.lock"));
+                            }
+                            send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
+                            send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_messages" }).to_string());
+                            send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_fork_messages" }).to_string());
+                        }
+                        Some("new_session") => {
+                            DELETE_SESSION.lock().unwrap().take();
+                            let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("failed");
+                            post_event(K_ERROR, format!("new_session: {e}"));
+                        }
+                        Some("fork") if ok => {
+                            if let Some(d) = v.get("data") { post_event(K_FORKED, d.to_string()); }
+                            send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
+                            send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_messages" }).to_string());
+                            send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_fork_messages" }).to_string());
+                        }
+                        Some("fork") => {
+                            let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("failed");
+                            post_event(K_ERROR, format!("fork: {e}"));
+                        }
                         _ => {}
                     }
                 }
@@ -364,6 +440,7 @@ fn start_pi() {
     send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
     send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_messages" }).to_string());
     send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_available_models" }).to_string());
+    send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_fork_messages" }).to_string());
 }
 
 fn send_frame(frame: String) {
@@ -388,7 +465,7 @@ fn send_prompt(text: &str) {
 #[derive(Clone, Copy)]
 struct Layout {
     conv: RECT, status: RECT, input: RECT, send: RECT,
-    newb: RECT, retry: RECT,
+    newb: RECT, retry: RECT, sessb: RECT,
     tmin: RECT, tmax: RECT, tclose: RECT, tset: RECT,
 }
 
@@ -399,6 +476,7 @@ fn layout(cw: i32, ch: i32) -> Layout {
     let send_w = input_h; // square icon button
     let status_h = 22;
     let retry_w = 78;
+    let sess_w = 78;
     let new_w = 96;
     let set_w = 36;
     let bw = 44;
@@ -411,13 +489,14 @@ fn layout(cw: i32, ch: i32) -> Layout {
     let tb_bot = tb_top + 26;
     let newb = RECT { left: pad, top: tb_top, right: pad + new_w, bottom: tb_bot };
     let retry = RECT { left: newb.right + 8, top: tb_top, right: newb.right + 8 + retry_w, bottom: tb_bot };
+    let sessb = RECT { left: retry.right + 8, top: tb_top, right: retry.right + 8 + sess_w, bottom: tb_bot };
     let tset = RECT { left: cw - pad - set_w, top: tb_top, right: cw - pad, bottom: tb_bot };
     Layout {
         conv: RECT { left: 0, top: content_top, right: cw, bottom: status_y - 6 },
         status: RECT { left: pad, top: status_y, right: cw - pad, bottom: status_y + status_h },
         input: RECT { left: pad, top: ch - pad - input_h, right: cw - pad - send_w - gap, bottom: ch - pad },
         send: RECT { left: cw - pad - send_w, top: ch - pad - input_h, right: cw - pad, bottom: ch - pad },
-        newb, retry, tmin, tmax, tclose, tset,
+        newb, retry, sessb, tmin, tmax, tclose, tset,
     }
 }
 
@@ -471,11 +550,13 @@ unsafe fn apply_theme(hwnd: HWND) {
     SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
     let old_brush = BRUSH_INPUT.swap(CreateSolidBrush(mix(pal().bg, pal().text, 0.07)) as isize, Relaxed);
     if old_brush != 0 { DeleteObject(old_brush as HGDIOBJ); }
-    let input = GetDlgItem(hwnd, ID_INPUT);
-    if !input.is_null() {
-        SendMessageW(input, WM_SETFONT, font_handle(&FONT_UI) as usize, 1);
-        let theme = if light { wide("Explorer") } else { wide("DarkMode_CFD") };
-        SetWindowTheme(input, theme.as_ptr(), null());
+    for id in [ID_INPUT, ID_MODEL_SEARCH] {
+        let input = GetDlgItem(hwnd, id);
+        if !input.is_null() {
+            SendMessageW(input, WM_SETFONT, font_handle(&FONT_UI) as usize, 1);
+            let theme = if light { wide("Explorer") } else { wide("DarkMode_CFD") };
+            SetWindowTheme(input, theme.as_ptr(), null());
+        }
     }
     InvalidateRect(hwnd, null(), 1);
 }
@@ -529,10 +610,10 @@ struct WrappedLine {
 struct LineGeom {
     x: i32, y: i32, h: i32,
     raw: Vec<usize>, ws: Vec<i32>, text: String,
-    hard: bool, src_pos: usize,
+    hard: bool, src_pos: usize, kind: LineKind,
 }
 
-struct BlockGeom { top: i32, bottom: i32, label_h: i32, lines: Vec<LineGeom> }
+struct BlockGeom { top: i32, bottom: i32, label_h: i32, lines: Vec<LineGeom>, more: Option<RECT> }
 
 struct BlockPrep {
     label: Option<String>,
@@ -540,6 +621,8 @@ struct BlockPrep {
     err_color: Option<u32>,
     label_h: i32,
     lines: Vec<WrappedLine>,
+    more: Option<String>,
+    more_h: i32,
     height: i32,
 }
 
@@ -739,6 +822,28 @@ fn config_dir() -> PathBuf {
     d
 }
 
+fn load_recent_models() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Ok(s) = std::fs::read_to_string(config_dir().join("agent-recent-models.txt")) {
+        for line in s.lines() {
+            if let Some((p, id)) = line.split_once('\t') {
+                if !p.is_empty() && !id.is_empty() { out.push((p.to_string(), id.to_string())); }
+            }
+            if out.len() >= 6 { break; }
+        }
+    }
+    out
+}
+
+fn remember_model(m: &ModelInfo) {
+    let mut r = RECENT_MODELS.lock().unwrap();
+    r.retain(|(p, id)| !(p == &m.provider && id == &m.id));
+    r.insert(0, (m.provider.clone(), m.id.clone()));
+    r.truncate(6);
+    let text = r.iter().map(|(p, id)| format!("{p}\t{id}")).collect::<Vec<_>>().join("\n");
+    let _ = std::fs::write(config_dir().join("agent-recent-models.txt"), text);
+}
+
 fn yolo_on() -> bool {
     !config_dir().join("agent-safe.txt").exists()
 }
@@ -757,8 +862,17 @@ fn set_resume(on: bool) {
     if on { let _ = std::fs::remove_file(p); } else { let _ = std::fs::write(p, "1"); }
 }
 
+fn show_thinking_on() -> bool {
+    !config_dir().join("agent-hide-thinking.txt").exists()
+}
+
+fn set_show_thinking(on: bool) {
+    let p = config_dir().join("agent-hide-thinking.txt");
+    if on { let _ = std::fs::remove_file(p); } else { let _ = std::fs::write(p, "1"); }
+}
+
 #[derive(Clone, Copy)]
-struct SettingsLayout { panel: RECT, row_resume: RECT, row_yolo: RECT, row_model: RECT }
+struct SettingsLayout { panel: RECT, row_resume: RECT, row_yolo: RECT, row_think: RECT, row_model: RECT }
 
 fn settings_layout(cw: i32, ch: i32) -> SettingsLayout {
     let content_top = TITLE_H + TOOLBAR_H;
@@ -767,17 +881,31 @@ fn settings_layout(cw: i32, ch: i32) -> SettingsLayout {
     let right = (cw - pad - 6).max(left + 120);
     let rows_top = content_top + 66;
     let row_h = 50;
-    let row_model_top = rows_top + 2 * row_h + 54;
+    let row_model_top = rows_top + 3 * row_h + 54;
     SettingsLayout {
         panel: RECT { left, top: content_top + 12, right, bottom: ch - pad },
         row_resume: RECT { left, top: rows_top, right, bottom: rows_top + row_h },
         row_yolo: RECT { left, top: rows_top + row_h, right, bottom: rows_top + 2 * row_h },
+        row_think: RECT { left, top: rows_top + 2 * row_h, right, bottom: rows_top + 3 * row_h },
         row_model: RECT { left, top: row_model_top, right, bottom: row_model_top + row_h },
     }
 }
 
-unsafe fn draw_toggle_row(dc: HDC, r: &RECT, title: &str, desc: &str, on: bool) {
+unsafe fn draw_row_focus(dc: HDC, r: &RECT, focused: bool) {
+    if !focused { return; }
     let p = pal();
+    let bg = CreateSolidBrush(mix(p.bg, p.accent, 0.07));
+    FillRect(dc, r, bg);
+    DeleteObject(bg as HGDIOBJ);
+    let bar = CreateSolidBrush(p.accent);
+    let br = RECT { left: r.left, top: r.top + 4, right: r.left + 3, bottom: r.bottom - 5 };
+    FillRect(dc, &br, bar);
+    DeleteObject(bar as HGDIOBJ);
+}
+
+unsafe fn draw_toggle_row(dc: HDC, r: &RECT, title: &str, desc: &str, on: bool, focused: bool) {
+    let p = pal();
+    draw_row_focus(dc, r, focused);
     let switch_w = 40;
     let tw = (r.right - r.left - switch_w - 14).max(60);
     draw_label(dc, font_handle(&FONT_UI), p.text, title, r.left, r.top, tw, 22);
@@ -813,8 +941,9 @@ unsafe fn draw_toggle_row(dc: HDC, r: &RECT, title: &str, desc: &str, on: bool) 
     DeleteObject(sep as HGDIOBJ);
 }
 
-unsafe fn draw_model_row(dc: HDC, r: &RECT, title: &str, desc: &str) {
+unsafe fn draw_model_row(dc: HDC, r: &RECT, title: &str, desc: &str, focused: bool) {
     let p = pal();
+    draw_row_focus(dc, r, focused);
     let tw = (r.right - r.left - 34).max(60);
     draw_label(dc, font_handle(&FONT_UI), p.text, title, r.left, r.top + 5, tw, 21);
     draw_label(dc, font_handle(&FONT_SMALL), p.dim, desc, r.left, r.top + 24, tw, 18);
@@ -843,19 +972,24 @@ unsafe fn paint_settings(mem: HDC, cw: i32, ch: i32) {
 
     draw_label(mem, h2, p.text, t!("Настройки", "Settings"), left, content_top + 12, width, 30);
 
+    let focus = SET_FOCUS.load(Relaxed);
     let sec1 = sl.row_resume.top - 20;
     draw_label(mem, small, p.dim, t!("АГЕНТ", "AGENT"), left, sec1, width, 18);
     draw_toggle_row(mem, &sl.row_resume,
         t!("Продолжать последний чат", "Resume last conversation"),
         t!("При запуске открывать предыдущую сессию", "Reopen the previous session on launch"),
-        resume_on());
+        resume_on(), focus == 0);
     draw_toggle_row(mem, &sl.row_yolo,
         t!("Инструменты без подтверждения", "Allow tools without asking"),
         t!("Запускать pi с --yolo, без диалогов подтверждения", "Run pi with --yolo, no approval prompts"),
-        yolo_on());
+        yolo_on(), focus == 1);
+    draw_toggle_row(mem, &sl.row_think,
+        t!("Показывать размышления", "Show thinking"),
+        t!("Отображать thinking-блоки модели в чате", "Display the model's thinking blocks in the chat"),
+        show_thinking_on(), focus == 2);
     draw_label(mem, small, p.dim,
-        t!("Изменения вступят в силу при следующем запуске pi.", "Changes apply the next time pi starts."),
-        left, sl.row_yolo.bottom + 6, width, 18);
+        t!("Продолжение и инструменты применятся при следующем запуске pi.", "Resume and tool settings apply the next time pi starts."),
+        left, sl.row_think.bottom + 6, width, 18);
 
     let sec2 = sl.row_model.top - 20;
     draw_label(mem, small, p.dim, t!("МОДЕЛЬ", "MODEL"), left, sec2, width, 18);
@@ -868,7 +1002,7 @@ unsafe fn paint_settings(mem: HDC, cw: i32, ch: i32) {
         model_desc.push_str(&format!("{} {}", fmt_tokens(st.win), t!("контекст", "context")));
     }
     if model_desc.is_empty() { model_desc = t!("Нажмите, чтобы выбрать модель", "Click to choose a model").to_string(); }
-    draw_model_row(mem, &sl.row_model, &model_title, &model_desc);
+    draw_model_row(mem, &sl.row_model, &model_title, &model_desc, focus == 3);
 
     let sec3 = sl.row_model.bottom + 26;
     draw_label(mem, small, p.dim, "PI", left, sec3, width, 18);
@@ -919,94 +1053,193 @@ unsafe fn paint_settings(mem: HDC, cw: i32, ch: i32) {
 }
 
 #[derive(Clone, Copy)]
-struct ModelsLayout { heading: RECT, list: RECT }
+struct ModelsLayout { heading: RECT, search: RECT, list: RECT }
 
 fn models_layout(cw: i32, ch: i32) -> ModelsLayout {
     let content_top = TITLE_H + TOOLBAR_H;
     let left = 18;
     let right = (cw - 18).max(left + 120);
     ModelsLayout {
-        heading: RECT { left, top: content_top + 12, right, bottom: content_top + 42 },
-        list: RECT { left, top: content_top + 70, right, bottom: (ch - 12).max(content_top + 120) },
+        heading: RECT { left, top: content_top + 10, right, bottom: content_top + 36 },
+        search: RECT { left, top: content_top + 42, right, bottom: content_top + 72 },
+        list: RECT { left, top: content_top + 82, right, bottom: (ch - 12).max(content_top + 150) },
     }
 }
 
-fn model_index_at(ml: &ModelsLayout, scroll: i32, n: usize, pt: POINT) -> Option<usize> {
-    if n == 0 { return None; }
+#[derive(Clone)]
+enum ModelRowKind { Header(String), Model(ModelInfo) }
+
+#[derive(Clone)]
+struct ModelRow { kind: ModelRowKind }
+
+fn row_height(r: &ModelRow) -> i32 {
+    match r.kind { ModelRowKind::Header(_) => 24, ModelRowKind::Model(_) => MODEL_ROW_H }
+}
+
+fn model_rows() -> Vec<ModelRow> {
+    let query = MODEL_QUERY.lock().unwrap().trim().to_lowercase();
+    let models = MODELS.lock().unwrap().clone();
+    let recents = RECENT_MODELS.lock().unwrap().clone();
+    let matches = |m: &ModelInfo| query.is_empty()
+        || m.name.to_lowercase().contains(&query)
+        || m.id.to_lowercase().contains(&query)
+        || m.provider.to_lowercase().contains(&query);
+    let mut rows: Vec<ModelRow> = Vec::new();
+    if models.is_empty() { return rows; }
+    if query.is_empty() {
+        let mut recent_models: Vec<ModelInfo> = Vec::new();
+        for (p, id) in &recents {
+            if let Some(m) = models.iter().find(|m| &m.provider == p && &m.id == id) {
+                recent_models.push(m.clone());
+            }
+        }
+        if !recent_models.is_empty() {
+            rows.push(ModelRow { kind: ModelRowKind::Header(t!("НЕДАВНИЕ", "RECENT").to_string()) });
+            for m in &recent_models { rows.push(ModelRow { kind: ModelRowKind::Model(m.clone()) }); }
+            let rest: Vec<ModelInfo> = models.iter().filter(|m| {
+                !recent_models.iter().any(|r| r.provider == m.provider && r.id == m.id)
+            }).cloned().collect();
+            if !rest.is_empty() {
+                rows.push(ModelRow { kind: ModelRowKind::Header(t!("ВСЕ МОДЕЛИ", "ALL MODELS").to_string()) });
+                for m in rest { rows.push(ModelRow { kind: ModelRowKind::Model(m) }); }
+            }
+        } else {
+            rows.push(ModelRow { kind: ModelRowKind::Header(t!("ВСЕ МОДЕЛИ", "ALL MODELS").to_string()) });
+            for m in models { rows.push(ModelRow { kind: ModelRowKind::Model(m) }); }
+        }
+    } else {
+        let mut ordered: Vec<ModelInfo> = Vec::new();
+        for (p, id) in &recents {
+            if let Some(m) = models.iter().find(|m| &m.provider == p && &m.id == id && matches(m)) {
+                ordered.push(m.clone());
+            }
+        }
+        for m in &models {
+            if matches(m) && !ordered.iter().any(|r| r.provider == m.provider && r.id == m.id) {
+                ordered.push(m.clone());
+            }
+        }
+        if !ordered.is_empty() {
+            rows.push(ModelRow { kind: ModelRowKind::Header(format!("{} ({})", t!("РЕЗУЛЬТАТЫ", "RESULTS"), ordered.len())) });
+            for m in ordered { rows.push(ModelRow { kind: ModelRowKind::Model(m) }); }
+        }
+    }
+    rows
+}
+
+fn model_row_at(ml: &ModelsLayout, scroll: i32, rows: &[ModelRow], pt: POINT) -> Option<usize> {
     if pt.x < ml.list.left || pt.x >= ml.list.right || pt.y < ml.list.top || pt.y >= ml.list.bottom { return None; }
-    let row = (pt.y - ml.list.top + scroll) / MODEL_ROW_H;
-    if row >= 0 && (row as usize) < n { Some(row as usize) } else { None }
+    let mut y = ml.list.top - scroll;
+    for (i, r) in rows.iter().enumerate() {
+        let h = row_height(r);
+        if pt.y >= y && pt.y < y + h { return Some(i); }
+        y += h;
+    }
+    None
+}
+
+fn models_total_height(rows: &[ModelRow]) -> i32 {
+    rows.iter().map(row_height).sum()
+}
+
+fn model_row_top(rows: &[ModelRow], idx: usize) -> i32 {
+    rows.iter().take(idx).map(row_height).sum()
+}
+
+fn first_model_row(rows: &[ModelRow], from: usize, dir: i32) -> Option<usize> {
+    if rows.is_empty() { return None; }
+    let n = rows.len() as i32;
+    let mut i = from as i32;
+    for _ in 0..n {
+        i += dir;
+        if i < 0 || i >= n { return None; }
+        if matches!(rows[i as usize].kind, ModelRowKind::Model(_)) { return Some(i as usize); }
+    }
+    None
 }
 
 unsafe fn paint_models(mem: HDC, cw: i32, ch: i32) {
     let p = pal();
     let ml = models_layout(cw, ch);
     draw_label(mem, font_handle(&FONT_H2), p.text, t!("Выбрать модель", "Choose model"),
-        ml.heading.left, ml.heading.top, ml.heading.right - ml.heading.left, 30);
+        ml.heading.left, ml.heading.top, ml.heading.right - ml.heading.left, 26);
     let st = STATUS.lock().unwrap().clone();
-    let sub = if st.model_name.is_empty() {
-        t!("Доступные модели pi", "Models available to pi").to_string()
-    } else {
-        format!("{}: {}", t!("Текущая", "Current"), st.model_name)
-    };
-    draw_label(mem, font_handle(&FONT_SMALL), p.dim, &sub,
-        ml.heading.left, ml.heading.top + 30, ml.heading.right - ml.heading.left, 18);
+    if !st.model_name.is_empty() {
+        let mut rc = RECT { left: ml.heading.left + 140, top: ml.heading.top, right: ml.heading.right, bottom: ml.heading.bottom };
+        let old = SelectObject(mem, font_handle(&FONT_SMALL) as HGDIOBJ);
+        SetTextColor(mem, p.dim);
+        SetBkMode(mem, TRANSPARENT as i32);
+        let sub = format!("{}: {}", t!("Текущая", "Current"), st.model_name);
+        let w = wide(&sub);
+        DrawTextW(mem, w.as_ptr(), -1, &mut rc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(mem, old);
+    }
 
-    let models = MODELS.lock().unwrap();
-    if models.is_empty() {
-        draw_label(mem, font_handle(&FONT_UI), p.dim,
-            t!("Загрузка моделей…", "Loading models…"),
+    let rows = model_rows();
+    if MODELS.lock().unwrap().is_empty() {
+        draw_label(mem, font_handle(&FONT_UI), p.dim, t!("Загрузка моделей…", "Loading models…"),
             ml.list.left, ml.list.top + 8, ml.list.right - ml.list.left, 24);
         return;
     }
-    let row_h = MODEL_ROW_H;
+    if rows.is_empty() {
+        draw_label(mem, font_handle(&FONT_UI), p.dim, t!("Ничего не найдено", "No matching models"),
+            ml.list.left, ml.list.top + 8, ml.list.right - ml.list.left, 24);
+        return;
+    }
     let view_h = (ml.list.bottom - ml.list.top).max(1);
-    let total = models.len() as i32 * row_h;
+    let total = models_total_height(&rows).max(1);
     let max_scroll = (total - view_h).max(0);
     let scroll_val = {
         let mut sc = MODEL_SCROLL.lock().unwrap();
         *sc = (*sc).clamp(0, max_scroll);
         *sc
     };
-    let first = (scroll_val / row_h).max(0) as usize;
-    let mut y = ml.list.top - (scroll_val % row_h);
     let saved = SaveDC(mem);
     let rgn = CreateRectRgn(ml.list.left - 2, ml.list.top, ml.list.right + 2, ml.list.bottom);
     SelectClipRgn(mem, rgn);
     let hot = HOT_MODEL.load(Relaxed);
     let ui = font_handle(&FONT_UI);
     let small = font_handle(&FONT_SMALL);
-    for (i, m) in models.iter().enumerate().skip(first) {
+    let mut y = ml.list.top - scroll_val;
+    for (i, row) in rows.iter().enumerate() {
+        let h = row_height(row);
         if y >= ml.list.bottom { break; }
-        if y + row_h > ml.list.top {
-            let r = RECT { left: ml.list.left, top: y, right: ml.list.right, bottom: y + row_h };
-            let selected = m.provider == st.provider && m.id == st.model_id;
-            let hovered = hot == i as isize;
-            if selected || hovered {
-                let fill = if selected { mix(p.bg, p.accent, 0.16) } else { mix(p.bg, p.text, 0.06) };
-                let b = CreateSolidBrush(fill);
-                FillRect(mem, &r, b);
-                DeleteObject(b as HGDIOBJ);
+        if y + h > ml.list.top {
+            match &row.kind {
+                ModelRowKind::Header(label) => {
+                    draw_label(mem, small, p.dim, label, ml.list.left + 10, y + 6, ml.list.right - ml.list.left - 16, 16);
+                }
+                ModelRowKind::Model(m) => {
+                    let r = RECT { left: ml.list.left, top: y, right: ml.list.right, bottom: y + h };
+                    let selected = m.provider == st.provider && m.id == st.model_id;
+                    let hovered = hot == i as isize;
+                    if selected || hovered {
+                        let fill = if selected { mix(p.bg, p.accent, 0.16) } else { mix(p.bg, p.text, 0.06) };
+                        let b = CreateSolidBrush(fill);
+                        FillRect(mem, &r, b);
+                        DeleteObject(b as HGDIOBJ);
+                    }
+                    if selected {
+                        let bar = CreateSolidBrush(p.accent);
+                        let br = RECT { left: r.left, top: r.top, right: r.left + 3, bottom: r.bottom };
+                        FillRect(mem, &br, bar);
+                        DeleteObject(bar as HGDIOBJ);
+                    }
+                    let tw = r.right - r.left - 16;
+                    draw_label(mem, ui, p.text, &m.name, r.left + 10, r.top + 5, tw, 17);
+                    let mut sub2 = String::new();
+                    if !m.provider.is_empty() { sub2.push_str(&m.provider); sub2.push_str(" · "); }
+                    sub2.push_str(&m.id);
+                    if m.context_window > 0 { sub2.push_str(&format!(" · {}", fmt_tokens(m.context_window))); }
+                    draw_label(mem, small, p.dim, &sub2, r.left + 10, r.top + 21, tw, 15);
+                    let sep = CreateSolidBrush(p.line);
+                    let lr = RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom };
+                    FillRect(mem, &lr, sep);
+                    DeleteObject(sep as HGDIOBJ);
+                }
             }
-            if selected {
-                let bar = CreateSolidBrush(p.accent);
-                let br = RECT { left: r.left, top: r.top, right: r.left + 3, bottom: r.bottom };
-                FillRect(mem, &br, bar);
-                DeleteObject(bar as HGDIOBJ);
-            }
-            let tw = r.right - r.left - 16;
-            draw_label(mem, ui, p.text, &m.name, r.left + 10, r.top + 5, tw, 17);
-            let mut sub2 = String::new();
-            if !m.provider.is_empty() { sub2.push_str(&m.provider); sub2.push_str(" · "); }
-            sub2.push_str(&m.id);
-            if m.context_window > 0 { sub2.push_str(&format!(" · {}", fmt_tokens(m.context_window))); }
-            draw_label(mem, small, p.dim, &sub2, r.left + 10, r.top + 21, tw, 15);
-            let sep = CreateSolidBrush(p.line);
-            let lr = RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom };
-            FillRect(mem, &lr, sep);
-            DeleteObject(sep as HGDIOBJ);
         }
-        y += row_h;
+        y += h;
     }
     RestoreDC(mem, saved);
     DeleteObject(rgn as HGDIOBJ);
@@ -1021,6 +1254,196 @@ unsafe fn paint_models(mem: HDC, cw: i32, ch: i32) {
     }
 }
 
+unsafe fn pick_model(hwnd: HWND, m: ModelInfo) {
+    let st = STATUS.lock().unwrap().clone();
+    if m.provider == st.provider && m.id == st.model_id {
+        show_view(hwnd, 1);
+        return;
+    }
+    remember_model(&m);
+    send_frame(serde_json::json!({
+        "id": cmd_id(), "type": "set_model",
+        "provider": m.provider, "modelId": m.id
+    }).to_string());
+    show_view(hwnd, 1);
+}
+
+unsafe extern "system" fn model_search_sub(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if msg == WM_KEYDOWN {
+        let parent = GetParent(h);
+        match wp {
+            p if p == VK_ESCAPE as usize => { show_view(parent, 1); return 0; }
+            p if p == VK_RETURN as usize => {
+                let rows = model_rows();
+                let lower = MODEL_QUERY.lock().unwrap().to_lowercase();
+                let filtered: Vec<usize> = rows.iter().enumerate().filter_map(|(i, r)| {
+                    if let ModelRowKind::Model(m) = &r.kind {
+                        let hit = lower.is_empty() || m.name.to_lowercase().contains(&lower) || m.id.to_lowercase().contains(&lower) || m.provider.to_lowercase().contains(&lower);
+                        if hit { Some(i) } else { None }
+                    } else { None }
+                }).collect();
+                let hot = HOT_MODEL.load(Relaxed);
+                let target = if hot >= 0 && filtered.contains(&(hot as usize)) { Some(hot as usize) }
+                    else if lower.is_empty() { filtered.first().copied() }
+                    else { filtered.first().copied() };
+                if let Some(i) = target {
+                    if let ModelRowKind::Model(m) = &rows[i].kind { pick_model(parent, m.clone()); }
+                }
+                return 0;
+            }
+            p if p == VK_DOWN as usize || p == VK_UP as usize => {
+                let rows = model_rows();
+                let cur = HOT_MODEL.load(Relaxed);
+                let dir = if p == VK_DOWN as usize { 1 } else { -1 };
+                let next = if cur < 0 {
+                    rows.iter().position(|r| matches!(r.kind, ModelRowKind::Model(_)))
+                } else {
+                    first_model_row(&rows, cur as usize, dir)
+                        .or_else(|| rows.iter().position(|r| matches!(r.kind, ModelRowKind::Model(_))))
+                };
+                if let Some(i) = next {
+                    HOT_MODEL.store(i as isize, Relaxed);
+                    let mut cr: RECT = std::mem::zeroed();
+                    GetClientRect(parent, &mut cr);
+                    let ml = models_layout(cr.right, cr.bottom);
+                    let view_h = (ml.list.bottom - ml.list.top).max(1);
+                    let max_scroll = (models_total_height(&rows) - view_h).max(0);
+                    let top = model_row_top(&rows, i);
+                    let h = row_height(&rows[i]);
+                    let mut sc = MODEL_SCROLL.lock().unwrap();
+                    if top < *sc { *sc = top; }
+                    else if top + h > *sc + view_h { *sc = (top + h - view_h).min(max_scroll); }
+                    *sc = (*sc).clamp(0, max_scroll);
+                    drop(sc);
+                    InvalidateRect(parent, null(), 0);
+                }
+                return 0;
+            }
+            _ => {}
+        }
+    }
+    DefSubclassProc(h, msg, wp, lp)
+}
+
+#[derive(Clone, Copy)]
+struct SessionsLayout { heading: RECT, clear: RECT, list: RECT }
+
+fn sessions_layout(cw: i32, ch: i32) -> SessionsLayout {
+    let content_top = TITLE_H + TOOLBAR_H;
+    let pad = 18;
+    let left = pad;
+    let right = (cw - pad - 6).max(left + 120);
+    SessionsLayout {
+        heading: RECT { left, top: content_top + 10, right, bottom: content_top + 36 },
+        clear: RECT { left: (right - 132).max(left + 120), top: content_top + 12, right, bottom: content_top + 38 },
+        list: RECT { left, top: content_top + 52, right, bottom: (ch - 12).max(content_top + 120) },
+    }
+}
+
+unsafe fn paint_sessions(mem: HDC, cw: i32, ch: i32) {
+    let p = pal();
+    let sl = sessions_layout(cw, ch);
+    draw_label(mem, font_handle(&FONT_H2), p.text, t!("Чаты", "Chats"),
+        sl.heading.left, sl.heading.top, (sl.clear.left - sl.heading.left - 8).max(60), 26);
+    // clear-history pill
+    {
+        let bg = mix(p.bg, p.text, 0.07);
+        let b = CreateSolidBrush(bg);
+        let pen = CreatePen(PS_SOLID as i32, 1, p.line);
+        let oldb = SelectObject(mem, b as HGDIOBJ);
+        let oldp = SelectObject(mem, pen as HGDIOBJ);
+        let r = sl.clear;
+        RoundRect(mem, r.left, r.top, r.right, r.bottom, 10, 10);
+        SelectObject(mem, oldp);
+        SelectObject(mem, oldb);
+        DeleteObject(pen as HGDIOBJ);
+        DeleteObject(b as HGDIOBJ);
+        let old = SelectObject(mem, font_handle(&FONT_SMALL) as HGDIOBJ);
+        SetTextColor(mem, p.text);
+        SetBkMode(mem, TRANSPARENT as i32);
+        let w = wide(t!("Очистить историю", "Clear history"));
+        let mut rc = r;
+        DrawTextW(mem, w.as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(mem, old);
+    }
+    let sessions = list_sessions();
+    if sessions.is_empty() {
+        draw_label(mem, font_handle(&FONT_UI), p.dim, t!("Нет сохранённых чатов", "No saved chats"),
+            sl.list.left, sl.list.top + 10, sl.list.right - sl.list.left, 24);
+        return;
+    }
+    let view_h = (sl.list.bottom - sl.list.top).max(1);
+    let total = sessions.len() as i32 * SESSION_ROW_H;
+    let max_scroll = (total - view_h).max(0);
+    let scroll_val = {
+        let mut sc = SESSION_SCROLL.lock().unwrap();
+        *sc = (*sc).clamp(0, max_scroll);
+        *sc
+    };
+    let active = STATUS.lock().map(|s| s.session_file.clone()).unwrap_or_default();
+    let saved = SaveDC(mem);
+    let rgn = CreateRectRgn(sl.list.left - 2, sl.list.top, sl.list.right + 2, sl.list.bottom);
+    SelectClipRgn(mem, rgn);
+    let hot = HOT_SESSION.load(Relaxed);
+    let ui = font_handle(&FONT_UI);
+    let small = font_handle(&FONT_SMALL);
+    let mut y = sl.list.top - scroll_val;
+    for (i, se) in sessions.iter().enumerate() {
+        if y >= sl.list.bottom { break; }
+        if y + SESSION_ROW_H > sl.list.top {
+            let r = RECT { left: sl.list.left, top: y, right: sl.list.right, bottom: y + SESSION_ROW_H };
+            let selected = se.path == active;
+            let hovered = hot == i as isize;
+            if selected || hovered {
+                let fill = if selected { mix(p.bg, p.accent, 0.16) } else { mix(p.bg, p.text, 0.06) };
+                let b = CreateSolidBrush(fill);
+                FillRect(mem, &r, b);
+                DeleteObject(b as HGDIOBJ);
+            }
+            if selected {
+                let bar = CreateSolidBrush(p.accent);
+                let br = RECT { left: r.left, top: r.top, right: r.left + 3, bottom: r.bottom };
+                FillRect(mem, &br, bar);
+                DeleteObject(bar as HGDIOBJ);
+            }
+            let tw = r.right - r.left - 20;
+            draw_label(mem, ui, p.text, &se.preview, r.left + 10, r.top + 8, tw, 20);
+            draw_label(mem, small, p.dim, &se.meta, r.left + 10, r.top + 30, tw - 60, 16);
+            if selected {
+                let old = SelectObject(mem, small as HGDIOBJ);
+                SetTextColor(mem, p.accent);
+                SetBkMode(mem, TRANSPARENT as i32);
+                let mut crc = RECT { left: r.right - 78, top: r.top + 30, right: r.right - 10, bottom: r.top + 46 };
+                let w = wide(t!("текущий", "current"));
+                DrawTextW(mem, w.as_ptr(), -1, &mut crc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                SelectObject(mem, old);
+            }
+            let sep = CreateSolidBrush(p.line);
+            let lr = RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom };
+            FillRect(mem, &lr, sep);
+            DeleteObject(sep as HGDIOBJ);
+        }
+        y += SESSION_ROW_H;
+    }
+    RestoreDC(mem, saved);
+    DeleteObject(rgn as HGDIOBJ);
+    if max_scroll > 0 {
+        let track_h = view_h - 8;
+        let bar_h = ((view_h as f32 / total as f32) * track_h as f32).max(24.0) as i32;
+        let bar_y = sl.list.top + 4 + ((scroll_val as f32 / max_scroll as f32) * (track_h - bar_h) as f32) as i32;
+        let sb = CreateSolidBrush(p.line);
+        let sr = RECT { left: sl.list.right + 4, top: bar_y, right: sl.list.right + 7, bottom: bar_y + bar_h };
+        FillRect(mem, &sr, sb);
+        DeleteObject(sb as HGDIOBJ);
+    }
+}
+
+fn session_index_at(sl: &SessionsLayout, scroll: i32, n: usize, pt: POINT) -> Option<usize> {
+    if n == 0 || pt.x < sl.list.left || pt.x >= sl.list.right || pt.y < sl.list.top || pt.y >= sl.list.bottom { return None; }
+    let row = (pt.y - sl.list.top + scroll) / SESSION_ROW_H;
+    if row >= 0 && (row as usize) < n { Some(row as usize) } else { None }
+}
+
 unsafe fn show_view(hwnd: HWND, view: isize) {
     VIEW.store(view, Relaxed);
     HOT_MODEL.store(-1, Relaxed);
@@ -1028,23 +1451,34 @@ unsafe fn show_view(hwnd: HWND, view: isize) {
     for id in [ID_INPUT, ID_SEND, ID_RETRY] {
         ShowWindow(GetDlgItem(hwnd, id), show);
     }
+    let search = GetDlgItem(hwnd, ID_MODEL_SEARCH);
+    if !search.is_null() { ShowWindow(search, if view == 2 { SW_SHOW } else { SW_HIDE }); }
+    if view == 3 {
+        *SESSION_SCROLL.lock().unwrap() = 0;
+        HOT_SESSION.store(-1, Relaxed);
+    }
     let newb = GetDlgItem(hwnd, ID_NEW);
     let lbl = if view == 0 { t!("Новый чат", "New chat") } else { t!("Назад", "Back") };
     SetWindowTextW(newb, wide(lbl).as_ptr());
     if view == 2 {
+        *MODEL_QUERY.lock().unwrap() = String::new();
+        HOT_MODEL.store(-1, Relaxed);
+        SetWindowTextW(search, wide("").as_ptr());
         let mut cr: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut cr);
         let ml = models_layout(cr.right, cr.bottom);
         let visible = (ml.list.bottom - ml.list.top).max(1);
         let st = STATUS.lock().unwrap().clone();
-        let models = MODELS.lock().unwrap();
-        if let Some(i) = models.iter().position(|m| m.provider == st.provider && m.id == st.model_id) {
-            let max_scroll = (models.len() as i32 * MODEL_ROW_H - visible).max(0);
-            let target = (i as i32 * MODEL_ROW_H - (visible - MODEL_ROW_H) / 2).clamp(0, max_scroll);
-            *MODEL_SCROLL.lock().unwrap() = target;
-        } else {
-            *MODEL_SCROLL.lock().unwrap() = 0;
-        }
+        let rows = model_rows();
+        let target = rows.iter().position(|r| match &r.kind {
+            ModelRowKind::Model(m) => m.provider == st.provider && m.id == st.model_id,
+            _ => false,
+        }).map(|i| {
+            let max_scroll = (models_total_height(&rows) - visible).max(0);
+            let top = model_row_top(&rows, i);
+            (top - (visible - MODEL_ROW_H) / 2).clamp(0, max_scroll)
+        }).unwrap_or(0);
+        *MODEL_SCROLL.lock().unwrap() = target;
     }
     {
         let mut chat = CHAT.lock().unwrap();
@@ -1054,7 +1488,16 @@ unsafe fn show_view(hwnd: HWND, view: isize) {
             chat.sel_focus = None;
         }
     }
-    if view == 0 { SetFocus(GetDlgItem(hwnd, ID_INPUT)); }
+    for id in [ID_NEW, ID_RETRY, ID_SESSIONS, ID_SETTINGS, ID_SEND, ID_MODEL_SEARCH] {
+        InvalidateRect(GetDlgItem(hwnd, id), null(), 1);
+    }
+    if view == 0 {
+        SetFocus(GetDlgItem(hwnd, ID_INPUT));
+    } else if view == 2 {
+        SetFocus(search);
+    } else {
+        SetFocus(hwnd);
+    }
     InvalidateRect(hwnd, null(), 1);
 }
 
@@ -1106,7 +1549,9 @@ unsafe fn paint_window(hwnd: HWND) {
 
     let view = VIEW.load(Relaxed);
     if view != 0 {
-        if view == 2 { paint_models(mem, cw, ch); } else { paint_settings(mem, cw, ch); }
+        if view == 2 { paint_models(mem, cw, ch); }
+        else if view == 3 { paint_sessions(mem, cw, ch); }
+        else { paint_settings(mem, cw, ch); }
         BitBlt(screen, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old_bmp);
         DeleteObject(bmp as HGDIOBJ);
@@ -1149,15 +1594,33 @@ unsafe fn paint_window(hwnd: HWND) {
 
     // parse markdown and wrap every block: heights, highlight spans and hit-testing share this layout
     let mut preps: Vec<BlockPrep> = Vec::with_capacity(chat.blocks.len());
+    let thinking_visible = show_thinking_on();
     for b in &chat.blocks {
-        let (label, label_color, is_tool, err_color) = match b.role {
+        if b.role == Role::Thinking && !thinking_visible {
+            preps.push(BlockPrep { label: None, label_color: p.dim, err_color: None, label_h: 0, lines: Vec::new(), more: None, more_h: 0, height: 0 });
+            continue;
+        }
+        let (label, label_color, is_plain, err_color) = match b.role {
             Role::You => (Some(t!("Вы", "You", ja: "あなた", pt: "Você", zh: "你").to_string()), p.accent, false, None),
             Role::Agent => (Some(t!("Агент", "Agent", ja: "エージェント", pt: "Agente", zh: "助手").to_string()), p.accent, false, None),
             Role::Tool => (None, p.dim, true, None),
             Role::Error => (Some("!".to_string()), rgb(255, 99, 88), false, Some(rgb(255, 120, 110))),
+            Role::Thinking => (Some(t!("Размышления", "Thinking").to_string()), p.dim, true, None),
         };
-        let md_lines = if is_tool {
-            markdown::parse_plain(&b.text, RunKind::Small, LineKind::Normal)
+        let mut more: Option<String> = None;
+        let mut more_h = 0;
+        let mut display = b.text.clone();
+        if b.role == Role::Tool && !b.expanded {
+            let total_chars = b.text.chars().count();
+            if total_chars > TOOL_COLLAPSE_CHARS {
+                let cut = b.text.char_indices().nth(TOOL_COLLAPSE_CHARS).map(|(i, _)| i).unwrap_or(b.text.len());
+                display = b.text[..cut].to_string();
+                more = Some(format!("{} (+{})", t!("Показать ещё", "Show more"), total_chars - TOOL_COLLAPSE_CHARS));
+                more_h = 20;
+            }
+        }
+        let md_lines = if is_plain {
+            markdown::parse_plain(&display, RunKind::Small, LineKind::Normal)
         } else {
             markdown::parse_markdown(&b.text)
         };
@@ -1165,11 +1628,11 @@ unsafe fn paint_window(hwnd: HWND) {
         for ml in &md_lines {
             wrap_md_line(mem, ml, text_w, &mut wlines);
         }
-        let label_h = if is_tool { 0 } else { LABEL_H };
-        let height = label_h + wlines.iter().map(|l| l.line_h).sum::<i32>();
-        preps.push(BlockPrep { label, label_color, err_color, label_h, lines: wlines, height });
+        let label_h = if b.role == Role::Tool { 0 } else { LABEL_H };
+        let height = label_h + wlines.iter().map(|l| l.line_h).sum::<i32>() + more_h;
+        preps.push(BlockPrep { label, label_color, err_color, label_h, lines: wlines, more, more_h, height });
     }
-    let total = pad_in + preps.iter().map(|b| b.height + HEAD_GAP).sum::<i32>() + pad_in;
+    let total = pad_in + preps.iter().map(|b| if b.height > 0 { b.height + HEAD_GAP } else { 0 }).sum::<i32>() + pad_in;
     let view_h = lay.conv.bottom - lay.conv.top;
     let max_scroll = (total - view_h).max(0);
     if chat.stick { chat.scroll = max_scroll; }
@@ -1192,7 +1655,7 @@ unsafe fn paint_window(hwnd: HWND) {
     let mut y = lay.conv.top + pad_in - scroll;
     for (bi, prep) in preps.iter().enumerate() {
         let top = y;
-        let mut bgeom = BlockGeom { top, bottom: top + prep.height, label_h: prep.label_h, lines: Vec::new() };
+        let mut bgeom = BlockGeom { top, bottom: top + prep.height, label_h: prep.label_h, lines: Vec::new(), more: None };
         if top + prep.height > lay.conv.top && top < lay.conv.bottom {
             if let Some(lbl) = &prep.label {
                 draw_label(mem, small, prep.label_color, lbl, lay.conv.left + pad_in, top, text_w, prep.label_h);
@@ -1276,12 +1739,19 @@ unsafe fn paint_window(hwnd: HWND) {
             }
             bgeom.lines.push(LineGeom {
                 x: lx, y: ly, h: wl.line_h, raw: wl.raw.clone(), ws: wl.xs.clone(),
-                text: wl.text.clone(), hard: wl.hard, src_pos: wl.src_pos,
+                text: wl.text.clone(), hard: wl.hard, src_pos: wl.src_pos, kind: wl.kind,
             });
             ly += wl.line_h;
         }
+        if let Some(more_text) = &prep.more {
+            let mr = RECT { left: lay.conv.left + pad_in, top: ly, right: lay.conv.right - pad_in, bottom: ly + prep.more_h };
+            if ly + prep.more_h > lay.conv.top && ly < lay.conv.bottom {
+                draw_label(mem, small, p.accent, more_text, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top);
+            }
+            bgeom.more = Some(mr);
+        }
         geom.push(bgeom);
-        y += prep.height + HEAD_GAP;
+        if prep.height > 0 { y += prep.height + HEAD_GAP; }
     }
     chat.geom = geom;
     DeleteObject(hl_brush as HGDIOBJ);
@@ -1353,6 +1823,7 @@ unsafe fn copy_all(hwnd: HWND) {
                 Role::Agent => out.push_str(&format!("{}: {}\n\n", t!("Агент", "Agent"), b.text)),
                 Role::Tool => out.push_str(&format!("{}\n", b.text)),
                 Role::Error => out.push_str(&format!("! {}\n\n", b.text)),
+                Role::Thinking => if show_thinking_on() { out.push_str(&format!("{}: {}\n\n", t!("Размышления", "Thinking"), b.text)); },
             }
         }
         out
@@ -1365,6 +1836,74 @@ unsafe fn copy_selection(hwnd: HWND) {
     if !text.is_empty() { set_clipboard(hwnd, &text); }
 }
 
+unsafe fn open_url(url: &str) {
+    let url = url.trim();
+    let target = if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+        url.to_string()
+    } else if url.starts_with("www.") {
+        format!("https://{url}")
+    } else {
+        return;
+    };
+    let op = wide("open");
+    let file = wide(&target);
+    ShellExecuteW(null_mut(), op.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL);
+}
+
+fn link_url_at(text: &str, raw_idx: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '[' && (i == 0 || chars[i - 1] != '\\') {
+            if let Some(rb) = (i + 1..chars.len()).find(|&k| chars[k] == ']') {
+                if rb + 1 < chars.len() && chars[rb + 1] == '(' {
+                    if let Some(rp) = (rb + 2..chars.len()).find(|&k| chars[k] == ')') {
+                        if raw_idx > i && raw_idx <= rb {
+                            let raw: String = chars[rb + 2..rp].iter().collect();
+                            let u = raw.trim().trim_matches(|c| c == '<' || c == '>').split_whitespace().next().unwrap_or("");
+                            if !u.is_empty() { return Some(u.to_string()); }
+                        }
+                        i = rp + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn block_at_point(chat: &Chat, pt: POINT) -> Option<usize> {
+    for (bi, g) in chat.geom.iter().enumerate() {
+        if g.bottom > g.top && pt.y >= g.top && pt.y < g.bottom { return Some(bi); }
+    }
+    None
+}
+
+fn code_block_at_point(chat: &Chat, pt: POINT) -> Option<String> {
+    for g in &chat.geom {
+        if g.bottom <= g.top || pt.y < g.top || pt.y >= g.bottom { continue; }
+        for (li, l) in g.lines.iter().enumerate() {
+            if l.kind == LineKind::CodeBlock && pt.y >= l.y && pt.y < l.y + l.h {
+                let mut a = li;
+                while a > 0 && g.lines[a - 1].kind == LineKind::CodeBlock { a -= 1; }
+                let mut z = li;
+                while z + 1 < g.lines.len() && g.lines[z + 1].kind == LineKind::CodeBlock { z += 1; }
+                let mut out = String::new();
+                for l2 in &g.lines[a..=z] {
+                    out.push_str(&l2.text);
+                    if l2.hard { out.push('\n'); }
+                }
+                while out.ends_with('\n') { out.pop(); }
+                return Some(out);
+            }
+        }
+        return None;
+    }
+    None
+}
+
 unsafe fn update_status(hwnd: HWND) {
     let (streaming, title) = {
         let chat = CHAT.lock().unwrap();
@@ -1374,6 +1913,7 @@ unsafe fn update_status(hwnd: HWND) {
     SetWindowTextW(hwnd, wide(&title).as_ptr());
     let glyph = if streaming { "\u{E71A}" } else { "\u{E724}" };
     SetWindowTextW(GetDlgItem(hwnd, ID_SEND), wide(glyph).as_ptr());
+    tray_refresh(hwnd);
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -1384,7 +1924,7 @@ unsafe fn send_current(hwnd: HWND) {
     SetWindowTextW(input, wide("").as_ptr());
     {
         let mut chat = CHAT.lock().unwrap();
-        chat.blocks.push(Block { role: Role::You, text: text.clone(), id: String::new() });
+        chat.blocks.push(Block { role: Role::You, text: text.clone(), id: String::new(), expanded: false });
         chat.stick = true;
         chat.sel_anchor = None;
         chat.sel_focus = None;
@@ -1416,40 +1956,59 @@ fn history_to_blocks(data: &serde_json::Value) -> Vec<Block> {
                     parts.push(t.to_string());
                 }
                 let text = parts.join("\n").trim().to_string();
-                if !text.is_empty() { blocks.push(Block { role: Role::You, text, id: String::new() }); }
+                if !text.is_empty() { blocks.push(Block { role: Role::You, text, id: String::new(), expanded: false }); }
             }
             "assistant" => {
                 let mut cur = String::new();
+                let mut th = String::new();
+                let flush_th = |blocks: &mut Vec<Block>, th: &mut String| {
+                    let t = th.trim().to_string();
+                    if !t.is_empty() { blocks.push(Block { role: Role::Thinking, text: t, id: String::new(), expanded: false }); }
+                    th.clear();
+                };
+                let flush_cur = |blocks: &mut Vec<Block>, cur: &mut String| {
+                    let t = cur.trim().to_string();
+                    if !t.is_empty() { blocks.push(Block { role: Role::Agent, text: t, id: String::new(), expanded: false }); }
+                    cur.clear();
+                };
                 if let Some(arr) = content.and_then(|c| c.as_array()) {
                     for blk in arr {
                         match blk.get("type").and_then(|x| x.as_str()) {
                             Some("text") => {
                                 if let Some(t) = blk.get("text").and_then(|x| x.as_str()) {
-                                    if !cur.is_empty() { cur.push_str("\n\n"); }
-                                    cur.push_str(t);
+                                    if !t.is_empty() {
+                                        flush_th(&mut blocks, &mut th);
+                                        cur.push_str(t);
+                                    }
+                                }
+                            }
+                            Some("thinking") => {
+                                let t = blk.get("thinking").or_else(|| blk.get("text")).and_then(|x| x.as_str()).unwrap_or("");
+                                if !t.is_empty() {
+                                    flush_cur(&mut blocks, &mut cur);
+                                    th.push_str(t);
                                 }
                             }
                             Some("toolCall") => {
-                                let t = cur.trim_end().to_string();
-                                if !t.is_empty() { blocks.push(Block { role: Role::Agent, text: t, id: String::new() }); }
-                                cur.clear();
+                                flush_th(&mut blocks, &mut th);
+                                flush_cur(&mut blocks, &mut cur);
                                 let name = blk.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
                                 let id = blk.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                                 let args = args_preview(blk.get("arguments").unwrap_or(&serde_json::Value::Null));
                                 let line = if args.is_empty() { format!("⚙ {name}") } else { format!("⚙ {name} · {args}") };
-                                blocks.push(Block { role: Role::Tool, text: line, id });
+                                blocks.push(Block { role: Role::Tool, text: line, id, expanded: false });
                             }
                             _ => {}
                         }
                     }
                 }
-                let t = cur.trim_end().to_string();
-                if !t.is_empty() { blocks.push(Block { role: Role::Agent, text: t, id: String::new() }); }
+                flush_th(&mut blocks, &mut th);
+                flush_cur(&mut blocks, &mut cur);
             }
             "toolResult" => {
                 let id = m.get("toolCallId").and_then(|x| x.as_str()).unwrap_or("");
                 let err = m.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
-                let result = truncate(&result_text(m), 1500);
+                let result = truncate(&result_text(m), TOOL_FULL_CAP);
                 if let Some(b) = blocks.iter_mut().rev().find(|b| b.role == Role::Tool && !b.id.is_empty() && b.id == id) {
                     if err { b.text.push_str("\n✗ "); } else if !result.is_empty() { b.text.push('\n'); }
                     if !result.is_empty() { b.text.push_str(result.trim_end()); }
@@ -1462,16 +2021,30 @@ fn history_to_blocks(data: &serde_json::Value) -> Vec<Block> {
 }
 
 unsafe fn apply_event(kind: usize, text: String) {
+    if kind == K_FORKED {
+        let hwnd = MAIN_HWND.load(Relaxed) as HWND;
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if v.get("cancelled").and_then(|x| x.as_bool()).unwrap_or(false) { return; }
+            if !hwnd.is_null() {
+                let t = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                SetWindowTextW(GetDlgItem(hwnd, ID_INPUT), wide(t).as_ptr());
+                show_view(hwnd, 0);
+            }
+        }
+        clear_chat_state();
+        if !hwnd.is_null() { update_status(hwnd); }
+        return;
+    }
     let mut chat = CHAT.lock().unwrap();
     match kind {
         K_AGENT_START => {
-            chat.blocks.push(Block { role: Role::Agent, text: String::new(), id: String::new() });
+            chat.blocks.push(Block { role: Role::Agent, text: String::new(), id: String::new(), expanded: false });
             chat.streaming = true;
         }
         K_DELTA => {
             match chat.blocks.last_mut() {
                 Some(b) if b.role == Role::Agent => b.text.push_str(&text),
-                _ => chat.blocks.push(Block { role: Role::Agent, text, id: String::new() }),
+                _ => chat.blocks.push(Block { role: Role::Agent, text, id: String::new(), expanded: false }),
             }
         }
         K_TOOL_START => {
@@ -1480,7 +2053,7 @@ unsafe fn apply_event(kind: usize, text: String) {
             let name = it.next().unwrap_or("tool");
             let args = it.next().unwrap_or("");
             let line = if args.is_empty() { format!("⚙ {name}") } else { format!("⚙ {name} · {args}") };
-            chat.blocks.push(Block { role: Role::Tool, text: line, id });
+            chat.blocks.push(Block { role: Role::Tool, text: line, id, expanded: false });
         }
         K_TOOL_END => {
             let mut it = text.splitn(3, SEP);
@@ -1492,10 +2065,16 @@ unsafe fn apply_event(kind: usize, text: String) {
                 if !result.is_empty() { b.text.push_str(result.trim_end()); }
             }
         }
+        K_THINKING_DELTA => {
+            match chat.blocks.last_mut() {
+                Some(b) if b.role == Role::Thinking => b.text.push_str(&text),
+                _ => chat.blocks.push(Block { role: Role::Thinking, text, id: String::new(), expanded: false }),
+            }
+        }
         K_DONE => chat.streaming = false,
         K_ERROR => {
             chat.streaming = false;
-            chat.blocks.push(Block { role: Role::Error, text, id: String::new() });
+            chat.blocks.push(Block { role: Role::Error, text, id: String::new(), expanded: false });
         }
         K_HISTORY => {
             if chat.blocks.is_empty() {
@@ -1520,8 +2099,21 @@ unsafe fn apply_event(kind: usize, text: String) {
                 let provider = mo.and_then(|m| m.get("provider")).and_then(|x| x.as_str()).unwrap_or("").to_string();
                 let ctx = v.get("contextTokens").and_then(|x| x.as_u64()).unwrap_or(0);
                 let win = v.get("contextWindow").and_then(|x| x.as_u64()).unwrap_or(0);
+                let session_file = v.get("sessionFile").and_then(|x| x.as_str()).unwrap_or("").to_string();
                 if let Ok(mut st) = STATUS.lock() {
-                    *st = Status { model_name, model_id, provider, ctx, win };
+                    *st = Status { model_name, model_id, provider, ctx, win, session_file };
+                }
+            }
+        }
+        K_FORKS => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let Some(arr) = v.get("messages").and_then(|m| m.as_array()) {
+                    let list: Vec<(String, String)> = arr.iter().filter_map(|m| {
+                        let id = m.get("entryId").and_then(|x| x.as_str())?.to_string();
+                        let t = m.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        Some((id, t))
+                    }).collect();
+                    *FORK_MSGS.lock().unwrap() = list;
                 }
             }
         }
@@ -1567,6 +2159,7 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
     let idx = match id {
         ID_MIN => 0, ID_MAX => 1, ID_CLOSE => 2,
         ID_NEW => 3, ID_SETTINGS => 4, ID_RETRY => 5,
+        ID_SESSIONS => 6,
         _ => -1,
     };
     let pressed = dis.itemState & ODS_SELECTED as u32 != 0;
@@ -1653,8 +2246,11 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
         return;
     }
 
-    // secondary pill: New chat / Back in the header, Retry above the input
-    let (bg, fg) = if pressed { (mix(under, p.text, 0.20), p.text) }
+    // secondary pill: New chat / Back / Retry / Chats in the toolbar
+    let active = id == ID_SESSIONS && VIEW.load(Relaxed) == 3;
+    let (bg, fg) = if active {
+        if pressed || is_hot { (mix(under, p.accent, 0.28), p.accent) } else { (mix(under, p.accent, 0.18), p.accent) }
+    } else if pressed { (mix(under, p.text, 0.20), p.text) }
     else if is_hot { (mix(under, p.text, 0.12), p.text) }
     else { (mix(under, p.text, 0.07), p.text) };
     let old = SelectObject(dis.hDC, font_handle(&FONT_SMALL) as HGDIOBJ);
@@ -1707,6 +2303,17 @@ unsafe fn save_geometry(hwnd: HWND) {
     let _ = std::fs::write(dir.join("agent-window.txt"), format!("{} {} {} {}", r.left, r.top, r.right - r.left, r.bottom - r.top));
 }
 
+fn tray_tip_text() -> String {
+    let streaming = CHAT.lock().map(|c| c.streaming).unwrap_or(false);
+    if streaming {
+        t!("WinRust Agent — работает…", "WinRust Agent — working…").to_string()
+    } else if TRAY_UNREAD.load(Relaxed) {
+        t!("WinRust Agent — новый ответ", "WinRust Agent — new reply").to_string()
+    } else {
+        "WinRust Agent".to_string()
+    }
+}
+
 unsafe fn tray_nid(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
@@ -1718,10 +2325,18 @@ unsafe fn tray_nid(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut ic = LoadIconW(inst, 1 as *const u16);
     if ic.is_null() { ic = LoadIconW(null_mut(), IDI_APPLICATION); }
     nid.hIcon = ic;
-    let tip = wide("WinRust Agent");
+    let tip_s = tray_tip_text();
+    let tip = wide(&tip_s);
     let n = tip.len().min(nid.szTip.len());
     nid.szTip[..n].copy_from_slice(&tip[..n]);
     nid
+}
+
+unsafe fn tray_refresh(hwnd: HWND) {
+    if !TRAY_ADDED.load(Relaxed) { return; }
+    let mut nid = tray_nid(hwnd);
+    nid.uFlags = NIF_TIP;
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 unsafe fn tray_add(hwnd: HWND) {
@@ -1747,7 +2362,46 @@ unsafe fn show_agent(hwnd: HWND) {
     ShowWindow(hwnd, SW_RESTORE);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    if VIEW.load(Relaxed) == 0 { SetFocus(GetDlgItem(hwnd, ID_INPUT)); }
+    TRAY_UNREAD.store(false, Relaxed);
+    tray_refresh(hwnd);
+    match VIEW.load(Relaxed) {
+        0 => { SetFocus(GetDlgItem(hwnd, ID_INPUT)); }
+        2 => { SetFocus(GetDlgItem(hwnd, ID_MODEL_SEARCH)); }
+        _ => { SetFocus(hwnd); }
+    }
+}
+
+unsafe fn show_toast(msg: &str) {
+    *TOAST_MSG.lock().unwrap() = msg.to_string();
+    let h = TOAST_HWND.load(Relaxed) as HWND;
+    if !h.is_null() {
+        let main = MAIN_HWND.load(Relaxed) as HWND;
+        let mon = if !main.is_null() { MonitorFromWindow(main, MONITOR_DEFAULTTONEAREST) } else { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        let (w, ht) = (320, 76);
+        let (x, y) = if GetMonitorInfoW(mon, &mut mi) != 0 {
+            ((mi.rcWork.right - w - 16).max(mi.rcWork.left), (mi.rcWork.bottom - ht - 16).max(mi.rcWork.top))
+        } else { (16, 16) };
+        SetWindowPos(h, HWND_TOPMOST, x, y, w, ht, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        InvalidateRect(h, null(), 1);
+        SetTimer(h, TOAST_TIMER, 5000, None);
+    }
+    // also ask a real Explorer tray for a balloon, when WinRust topbar is not the shell
+    let main = MAIN_HWND.load(Relaxed) as HWND;
+    if !main.is_null() && TRAY_ADDED.load(Relaxed) {
+        let mut nid = tray_nid(main);
+        nid.uFlags = NIF_INFO;
+        let title = wide("WinRust Agent");
+        let nt = title.len().min(nid.szInfoTitle.len());
+        nid.szInfoTitle[..nt].copy_from_slice(&title[..nt]);
+        let body = wide(msg);
+        let nb = body.len().min(nid.szInfo.len());
+        nid.szInfo[..nb].copy_from_slice(&body[..nb]);
+        nid.dwInfoFlags = NIIF_INFO;
+        nid.Anonymous.uTimeout = 5000;
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
 }
 
 unsafe fn stop_pi() {
@@ -1763,10 +2417,18 @@ unsafe fn stop_pi() {
 }
 
 unsafe fn tray_menu(hwnd: HWND) {
+    let streaming = CHAT.lock().map(|c| c.streaming).unwrap_or(false);
     let menu = CreatePopupMenu();
     let m_open = wide(t!("Открыть", "Open"));
+    let m_new = wide(t!("Новый чат", "New chat"));
+    let m_stop = wide(t!("Остановить", "Stop"));
+    let m_settings = wide(t!("Настройки", "Settings"));
     let m_close = wide(t!("Закрыть", "Close"));
     AppendMenuW(menu, MF_STRING, TRAY_CMD_OPEN as usize, m_open.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    AppendMenuW(menu, MF_STRING, TRAY_CMD_NEW as usize, m_new.as_ptr());
+    if streaming { AppendMenuW(menu, MF_STRING, TRAY_CMD_STOP as usize, m_stop.as_ptr()); }
+    AppendMenuW(menu, MF_STRING, TRAY_CMD_SETTINGS as usize, m_settings.as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, TRAY_CMD_CLOSE as usize, m_close.as_ptr());
     SetMenuDefaultItem(menu, TRAY_CMD_OPEN as u32, 0);
@@ -1776,8 +2438,133 @@ unsafe fn tray_menu(hwnd: HWND) {
     let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
     DestroyMenu(menu);
     PostMessageW(hwnd, 0 /* WM_NULL */, 0, 0);
-    if chosen == TRAY_CMD_OPEN { show_agent(hwnd); }
-    else if chosen == TRAY_CMD_CLOSE { PostMessageW(hwnd, WM_QUIT_AGENT, 0, 0); }
+    match chosen {
+        TRAY_CMD_OPEN => show_agent(hwnd),
+        TRAY_CMD_NEW => { show_agent(hwnd); new_chat(hwnd); }
+        TRAY_CMD_STOP => { send_frame(serde_json::json!({ "id": cmd_id(), "type": "abort" }).to_string()); }
+        TRAY_CMD_SETTINGS => { show_agent(hwnd); show_view(hwnd, 1); }
+        TRAY_CMD_CLOSE => { PostMessageW(hwnd, WM_QUIT_AGENT, 0, 0); }
+        _ => {}
+    }
+}
+
+fn clear_chat_state() {
+    let mut chat = CHAT.lock().unwrap();
+    chat.blocks.clear();
+    chat.streaming = false;
+    chat.scroll = 0;
+    chat.stick = true;
+    chat.sel_anchor = None;
+    chat.sel_focus = None;
+    chat.dragging = false;
+    chat.geom.clear();
+}
+
+unsafe fn new_chat(hwnd: HWND) {
+    send_frame(serde_json::json!({ "id": cmd_id(), "type": "new_session" }).to_string());
+    send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
+    send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_fork_messages" }).to_string());
+    let input = GetDlgItem(hwnd, ID_INPUT);
+    if !input.is_null() { SetWindowTextW(input, wide("").as_ptr()); }
+    clear_chat_state();
+    update_status(hwnd);
+}
+
+fn sessions_dir() -> PathBuf {
+    let sf = STATUS.lock().map(|s| s.session_file.clone()).unwrap_or_default();
+    if !sf.is_empty() {
+        let p = PathBuf::from(&sf);
+        if let Some(parent) = p.parent() {
+            if parent.exists() { return parent.to_path_buf(); }
+        }
+    }
+    let home = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    let cwd = std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default();
+    let enc = format!("--{}--", cwd.replace(':', "-").replace('\\', "-").replace('/', "-"));
+    home.join(".pi").join("agent").join("sessions").join(enc)
+}
+
+fn session_preview(path: &std::path::Path) -> String {
+    if let Ok(f) = std::fs::File::open(path) {
+        use std::io::BufRead;
+        let reader = std::io::BufReader::new(f);
+        for line in reader.lines().take(200).flatten() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                if v.get("type").and_then(|x| x.as_str()) == Some("message") {
+                    let m = v.get("message");
+                    if m.and_then(|m| m.get("role")).and_then(|x| x.as_str()) == Some("user") {
+                        let content = m.and_then(|m| m.get("content"));
+                        let text = if let Some(arr) = content.and_then(|c| c.as_array()) {
+                            arr.iter().filter_map(|b| {
+                                if b.get("type").and_then(|x| x.as_str()) == Some("text") {
+                                    b.get("text").and_then(|x| x.as_str())
+                                } else { None }
+                            }).collect::<Vec<_>>().join(" ")
+                        } else {
+                            content.and_then(|c| c.as_str()).unwrap_or("").to_string()
+                        };
+                        let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if !t.is_empty() { return truncate(&t, 90); }
+                    }
+                }
+            }
+        }
+    }
+    t!("(пустой чат)", "(empty chat)").to_string()
+}
+
+fn session_meta(path: &std::path::Path) -> String {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut parts = stem.splitn(2, 'T');
+    let date = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("");
+    let time = rest.split('.').next().unwrap_or("").replace('-', ":");
+    if !date.is_empty() && !time.is_empty() { format!("{date} {time}") } else { stem.to_string() }
+}
+
+#[derive(Clone)]
+struct SessionInfo { path: String, preview: String, meta: String }
+
+fn list_sessions() -> Vec<SessionInfo> {
+    let dir = sessions_dir();
+    let mut v: Vec<(u64, SessionInfo)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("jsonl") { continue; }
+            let mt = e.metadata().ok().and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs()).unwrap_or(0);
+            v.push((mt, SessionInfo {
+                path: p.display().to_string(),
+                preview: session_preview(&p),
+                meta: session_meta(&p),
+            }));
+        }
+    }
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.into_iter().take(100).map(|(_, s)| s).collect()
+}
+
+unsafe fn switch_session(hwnd: HWND, path: &str) {
+    let input = GetDlgItem(hwnd, ID_INPUT);
+    if !input.is_null() { SetWindowTextW(input, wide("").as_ptr()); }
+    clear_chat_state();
+    send_frame(serde_json::json!({ "id": cmd_id(), "type": "switch_session", "sessionPath": path }).to_string());
+    show_view(hwnd, 0);
+    update_status(hwnd);
+}
+
+fn fork_entry_for(chat: &Chat, bi: usize) -> Option<String> {
+    let b = chat.blocks.get(bi)?;
+    if b.role != Role::You { return None; }
+    let txt = b.text.trim();
+    let ordinal = chat.blocks[..=bi].iter().filter(|b| b.role == Role::You).count().saturating_sub(1);
+    let forks = FORK_MSGS.lock().unwrap();
+    if let Some((id, ft)) = forks.get(ordinal) {
+        if ft.trim() == txt { return Some(id.clone()); }
+    }
+    forks.iter().rev().find(|(_, ft)| ft.trim() == txt).map(|(id, _)| id.clone())
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1807,6 +2594,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let retry = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Retry").as_ptr(),
                 (WS_CHILD as i32 | WS_VISIBLE as i32 | BS_OWNERDRAW) as u32,
                 0, 0, 10, 10, hwnd, ID_RETRY as *mut c_void, inst, null());
+            let sessb = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Chats").as_ptr(),
+                (WS_CHILD as i32 | WS_VISIBLE as i32 | BS_OWNERDRAW) as u32,
+                0, 0, 10, 10, hwnd, ID_SESSIONS as *mut c_void, inst, null());
+            SetWindowTextW(sessb, wide(t!("Чаты", "Chats")).as_ptr());
+            let search = CreateWindowExW(0, wide("EDIT").as_ptr(), wide("").as_ptr(),
+                (WS_CHILD as i32 | ES_AUTOHSCROLL | ES_LEFT) as u32,
+                0, 0, 10, 10, hwnd, ID_MODEL_SEARCH as *mut c_void, inst, null());
+            let cue_s = wide(t!("Поиск моделей…", "Search models…"));
+            SendMessageW(search, 0x1501 /* EM_SETCUEBANNER */, 1, cue_s.as_ptr() as isize);
+            SetWindowSubclass(search, Some(model_search_sub), 2, 0);
             SetWindowTextW(newb, wide(t!("Новый чат", "New chat")).as_ptr());
             SetWindowTextW(retry, wide(t!("Повторить", "Retry")).as_ptr());
             let mk_title_btn = |glyph: &str, id: i32| CreateWindowExW(0, wide("BUTTON").as_ptr(), wide(glyph).as_ptr(),
@@ -1823,6 +2620,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             SetWindowSubclass(newb, Some(title_sub), 3, 0);
             SetWindowSubclass(tset, Some(title_sub), 4, 0);
             SetWindowSubclass(retry, Some(title_sub), 5, 0);
+            SetWindowSubclass(sessb, Some(title_sub), 6, 0);
             let _ = tset;
             let _ = input;
             apply_theme(hwnd);
@@ -1837,15 +2635,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_PI_EVENT => {
             let events: Vec<(usize, String)> = { let mut g = EVENTS.lock().unwrap(); g.drain(..).collect() };
             let mut finished = false;
+            let mut error_msg: Option<String> = None;
             for (kind, text) in events {
                 if kind == K_DONE { finished = true; }
+                if kind == K_ERROR { error_msg = Some(text.clone()); }
                 apply_event(kind, text);
             }
             update_status(hwnd);
+            let hidden = IsWindowVisible(hwnd) == 0;
+            let minimized = IsIconic(hwnd) != 0;
             if finished {
                 send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
                 let fg = GetForegroundWindow() == hwnd;
-                let minimized = IsIconic(hwnd) != 0;
+                if hidden || minimized {
+                    TRAY_UNREAD.store(true, Relaxed);
+                    tray_refresh(hwnd);
+                    show_toast(&t!("Ход завершён — откройте чат", "Turn complete — open the chat"));
+                }
                 if !fg || minimized {
                     let mut fi: FLASHWINFO = std::mem::zeroed();
                     fi.cbSize = size_of::<FLASHWINFO>() as u32;
@@ -1853,6 +2659,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     fi.dwFlags = FLASHW_TRAY;
                     fi.uCount = 3;
                     FlashWindowEx(&fi);
+                }
+            }
+            if let Some(e) = error_msg {
+                if hidden || minimized {
+                    TRAY_UNREAD.store(true, Relaxed);
+                    tray_refresh(hwnd);
+                    show_toast(&format!("{}: {}", t!("Ошибка", "Error"), truncate(&e, 70)));
                 }
             }
             return 0;
@@ -1903,7 +2716,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
             }
             mmi.ptMinTrackSize.x = 380;
-            mmi.ptMinTrackSize.y = 520;
+            mmi.ptMinTrackSize.y = 580;
             return 0;
         }
         WM_SIZE => {
@@ -1917,10 +2730,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             mv(GetDlgItem(hwnd, ID_SEND), lay.send);
             mv(GetDlgItem(hwnd, ID_NEW), lay.newb);
             mv(GetDlgItem(hwnd, ID_RETRY), lay.retry);
+            mv(GetDlgItem(hwnd, ID_SESSIONS), lay.sessb);
             mv(GetDlgItem(hwnd, ID_MIN), lay.tmin);
             mv(GetDlgItem(hwnd, ID_MAX), lay.tmax);
             mv(GetDlgItem(hwnd, ID_CLOSE), lay.tclose);
             mv(GetDlgItem(hwnd, ID_SETTINGS), lay.tset);
+            let ml = models_layout(cr.right, cr.bottom);
+            MoveWindow(GetDlgItem(hwnd, ID_MODEL_SEARCH), ml.search.left, ml.search.top,
+                ml.search.right - ml.search.left, ml.search.bottom - ml.search.top, 1);
             let zoomed = IsZoomed(hwnd) != 0;
             SetWindowTextW(GetDlgItem(hwnd, ID_MAX), wide(if zoomed { "\u{E923}" } else { "\u{E922}" }).as_ptr());
             InvalidateRect(hwnd, null(), 0);
@@ -1945,6 +2762,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_COMMAND => {
             let id = wp as u32 & 0xFFFF;
             let notif = (wp as u32) >> 16;
+            if id == ID_MODEL_SEARCH as u32 && notif == 0x0300 /* EN_CHANGE */ {
+                let q = get_text(GetDlgItem(hwnd, ID_MODEL_SEARCH));
+                *MODEL_QUERY.lock().unwrap() = q;
+                *MODEL_SCROLL.lock().unwrap() = 0;
+                HOT_MODEL.store(-1, Relaxed);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
             if notif == BN_CLICKED as u32 {
                 match id as i32 {
                     ID_SEND => {
@@ -1958,27 +2783,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     ID_NEW => {
                         match VIEW.load(Relaxed) {
                             2 => show_view(hwnd, 1),
+                            3 => show_view(hwnd, 0),
                             1 => show_view(hwnd, 0),
-                            _ => {
-                                send_frame(serde_json::json!({ "id": cmd_id(), "type": "new_session" }).to_string());
-                                send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
-                                let mut chat = CHAT.lock().unwrap();
-                                chat.blocks.clear();
-                                chat.streaming = false;
-                                chat.scroll = 0;
-                                chat.stick = true;
-                                chat.sel_anchor = None;
-                                chat.sel_focus = None;
-                                chat.dragging = false;
-                                chat.geom.clear();
-                                drop(chat);
-                                update_status(hwnd);
-                            }
+                            _ => new_chat(hwnd),
                         }
                     }
                     ID_SETTINGS => {
                         let v = VIEW.load(Relaxed);
                         show_view(hwnd, if v == 1 { 0 } else { 1 });
+                    }
+                    ID_SESSIONS => {
+                        let v = VIEW.load(Relaxed);
+                        show_view(hwnd, if v == 3 { 0 } else { 3 });
                     }
                     ID_RETRY => {
                         send_frame(serde_json::json!({ "id": cmd_id(), "type": "retry" }).to_string());
@@ -2001,10 +2817,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 GetClientRect(hwnd, &mut cr);
                 let ml = models_layout(cr.right, cr.bottom);
                 let view_h = (ml.list.bottom - ml.list.top).max(1);
-                let n = MODELS.lock().unwrap().len() as i32;
-                let max_scroll = (n * MODEL_ROW_H - view_h).max(0);
+                let rows = model_rows();
+                let max_scroll = (models_total_height(&rows) - view_h).max(0);
                 let mut sc = MODEL_SCROLL.lock().unwrap();
                 *sc = (*sc - delta / 120 * MODEL_ROW_H * 3).clamp(0, max_scroll);
+                drop(sc);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            if view == 3 {
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut cr);
+                let sl = sessions_layout(cr.right, cr.bottom);
+                let view_h = (sl.list.bottom - sl.list.top).max(1);
+                let n = list_sessions().len() as i32;
+                let max_scroll = (n * SESSION_ROW_H - view_h).max(0);
+                let mut sc = SESSION_SCROLL.lock().unwrap();
+                *sc = (*sc - delta / 120 * SESSION_ROW_H * 3).clamp(0, max_scroll);
                 drop(sc);
                 InvalidateRect(hwnd, null(), 0);
                 return 0;
@@ -2023,16 +2852,44 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut cr);
             let view = VIEW.load(Relaxed);
+            if view == 3 {
+                let sl = sessions_layout(cr.right, cr.bottom);
+                if pt.x >= sl.clear.left && pt.x < sl.clear.right && pt.y >= sl.clear.top && pt.y < sl.clear.bottom {
+                    let old = STATUS.lock().map(|s| s.session_file.clone()).unwrap_or_default();
+                    let msg = wide(t!("Удалить историю текущего чата? Файл сессии будет удалён.", "Delete the current chat history? The session file will be removed."));
+                    let title = wide("WinRust Agent");
+                    if MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) == IDYES {
+                        if !old.is_empty() { *DELETE_SESSION.lock().unwrap() = Some(old); }
+                        new_chat(hwnd);
+                        show_view(hwnd, 0);
+                    }
+                    return 0;
+                }
+                let scroll = *SESSION_SCROLL.lock().unwrap();
+                let sessions = list_sessions();
+                if let Some(i) = session_index_at(&sl, scroll, sessions.len(), pt) {
+                    let path = sessions[i].path.clone();
+                    switch_session(hwnd, &path);
+                }
+                return 0;
+            }
             if view == 1 {
                 let sl = settings_layout(cr.right, cr.bottom);
                 let inside = |r: &RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
                 if inside(&sl.row_resume) {
+                    SET_FOCUS.store(0, Relaxed);
                     set_resume(!resume_on());
                     InvalidateRect(hwnd, null(), 0);
                 } else if inside(&sl.row_yolo) {
+                    SET_FOCUS.store(1, Relaxed);
                     set_yolo(!yolo_on());
                     InvalidateRect(hwnd, null(), 0);
+                } else if inside(&sl.row_think) {
+                    SET_FOCUS.store(2, Relaxed);
+                    set_show_thinking(!show_thinking_on());
+                    InvalidateRect(hwnd, null(), 0);
                 } else if inside(&sl.row_model) {
+                    SET_FOCUS.store(3, Relaxed);
                     show_view(hwnd, 2);
                 }
                 return 0;
@@ -2040,23 +2897,28 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if view == 2 {
                 let ml = models_layout(cr.right, cr.bottom);
                 let scroll = *MODEL_SCROLL.lock().unwrap();
-                let picked = {
-                    let models = MODELS.lock().unwrap();
-                    model_index_at(&ml, scroll, models.len(), pt).map(|i| models[i].clone())
-                };
-                if let Some(m) = picked {
-                    let st = STATUS.lock().unwrap().clone();
-                    if m.provider == st.provider && m.id == st.model_id {
-                        show_view(hwnd, 1);
-                    } else {
-                        send_frame(serde_json::json!({
-                            "id": cmd_id(), "type": "set_model",
-                            "provider": m.provider, "modelId": m.id
-                        }).to_string());
-                        show_view(hwnd, 1);
+                let rows = model_rows();
+                let picked = model_row_at(&ml, scroll, &rows, pt).and_then(|i| match &rows[i].kind {
+                    ModelRowKind::Model(m) => Some(m.clone()),
+                    _ => None,
+                });
+                if let Some(m) = picked { pick_model(hwnd, m); }
+                return 0;
+            }
+            {
+                let mut toggled = false;
+                let mut chat = CHAT.lock().unwrap();
+                for (bi, g) in chat.geom.iter().enumerate() {
+                    if let Some(r) = g.more {
+                        if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
+                            if let Some(b) = chat.blocks.get_mut(bi) { b.expanded = !b.expanded; toggled = true; }
+                            break;
+                        }
                     }
                 }
-                return 0;
+                if toggled { chat.geom.clear(); }
+                drop(chat);
+                if toggled { InvalidateRect(hwnd, null(), 0); return 0; }
             }
             let lay = layout(cr.right, cr.bottom);
             if pt.x >= lay.conv.left && pt.x < lay.conv.right && pt.y >= lay.conv.top && pt.y < lay.conv.bottom {
@@ -2073,14 +2935,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_MOUSEMOVE => {
+            if VIEW.load(Relaxed) == 3 {
+                let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(hwnd, &mut cr);
+                let sl = sessions_layout(cr.right, cr.bottom);
+                let scroll = *SESSION_SCROLL.lock().unwrap();
+                let n = list_sessions().len();
+                let idx = session_index_at(&sl, scroll, n, pt).map(|i| i as isize).unwrap_or(-1);
+                if HOT_SESSION.swap(idx, Relaxed) != idx { InvalidateRect(hwnd, null(), 0); }
+                return 0;
+            }
             if VIEW.load(Relaxed) == 2 {
                 let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
                 let mut cr: RECT = std::mem::zeroed();
                 GetClientRect(hwnd, &mut cr);
                 let ml = models_layout(cr.right, cr.bottom);
                 let scroll = *MODEL_SCROLL.lock().unwrap();
-                let n = MODELS.lock().unwrap().len();
-                let idx = model_index_at(&ml, scroll, n, pt).map(|i| i as isize).unwrap_or(-1);
+                let rows = model_rows();
+                let idx = model_row_at(&ml, scroll, &rows, pt)
+                    .filter(|&i| matches!(rows[i].kind, ModelRowKind::Model(_)))
+                    .map(|i| i as isize).unwrap_or(-1);
                 if HOT_MODEL.swap(idx, Relaxed) != idx { InvalidateRect(hwnd, null(), 0); }
                 return 0;
             }
@@ -2094,15 +2969,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_LBUTTONUP => {
-            let mut chat = CHAT.lock().unwrap();
-            if chat.dragging {
-                chat.dragging = false;
-                if chat.sel_anchor == chat.sel_focus {
-                    chat.sel_anchor = None;
-                    chat.sel_focus = None;
+            let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            let mut url_to_open: Option<String> = None;
+            let mut was_dragging = false;
+            {
+                let mut chat = CHAT.lock().unwrap();
+                if chat.dragging {
+                    was_dragging = true;
+                    chat.dragging = false;
+                    if chat.sel_anchor == chat.sel_focus {
+                        if let Some(pos) = hit_test(&chat, pt) {
+                            if let Some(b) = chat.blocks.get(pos.block) {
+                                if matches!(b.role, Role::You | Role::Agent) {
+                                    url_to_open = link_url_at(&b.text, pos.ch);
+                                }
+                            }
+                        }
+                        chat.sel_anchor = None;
+                        chat.sel_focus = None;
+                    }
                 }
-                drop(chat);
+            }
+            if was_dragging {
                 ReleaseCapture();
+                if let Some(u) = url_to_open { open_url(&u); }
                 InvalidateRect(hwnd, null(), 0);
             }
             return 0;
@@ -2144,27 +3034,95 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_RBUTTONUP => {
             if VIEW.load(Relaxed) != 0 { return 0; }
-            let has_sel = { let chat = CHAT.lock().unwrap(); sel_range(&chat).is_some() };
+            let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
+            let (has_sel, code_opt, tool_opt, fork_opt) = {
+                let chat = CHAT.lock().unwrap();
+                let bi = block_at_point(&chat, pt);
+                let tool = bi.and_then(|i| chat.blocks.get(i).filter(|b| b.role == Role::Tool).map(|b| (i, b.expanded, b.text.chars().count() > TOOL_COLLAPSE_CHARS)));
+                let fork = bi.and_then(|i| fork_entry_for(&chat, i));
+                (sel_range(&chat).is_some(), code_block_at_point(&chat, pt), tool, fork)
+            };
             let menu = CreatePopupMenu();
             let m_copy = wide(t!("Копировать", "Copy"));
             let m_all = wide(t!("Копировать всё", "Copy all"));
+            let m_code = wide(t!("Копировать код", "Copy code"));
+            let m_tool = wide(t!("Копировать вывод", "Copy tool output"));
+            let m_fork = wide(t!("Ответвить отсюда", "Fork from here"));
             AppendMenuW(menu, MF_STRING | if has_sel { MF_ENABLED } else { MF_GRAYED }, 2, m_copy.as_ptr());
             AppendMenuW(menu, MF_STRING, 1, m_all.as_ptr());
+            if code_opt.is_some() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, 3, m_code.as_ptr());
+            }
+            if let Some((_, expanded, can_expand)) = tool_opt {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, 4, m_tool.as_ptr());
+                if can_expand || expanded {
+                    let m_more = wide(if expanded { t!("Свернуть вывод", "Collapse output") } else { t!("Показать весь вывод", "Show full output") });
+                    AppendMenuW(menu, MF_STRING, 5, m_more.as_ptr());
+                }
+            }
+            if fork_opt.is_some() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, 6, m_fork.as_ptr());
+            }
             if has_sel { SetMenuDefaultItem(menu, 2, 0); }
-            let mut pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
-            ClientToScreen(hwnd, &mut pt);
-            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+            else if code_opt.is_some() { SetMenuDefaultItem(menu, 3, 0); }
+            let mut sp = pt;
+            ClientToScreen(hwnd, &mut sp);
+            let chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, 0, hwnd, null());
             DestroyMenu(menu);
             if chosen == 2 { copy_selection(hwnd); }
             else if chosen == 1 { copy_all(hwnd); }
+            else if chosen == 3 { if let Some(code) = code_opt { set_clipboard(hwnd, &code); } }
+            else if chosen == 4 {
+                if let Some((bi, _, _)) = tool_opt {
+                    let text = { CHAT.lock().unwrap().blocks.get(bi).map(|b| b.text.clone()).unwrap_or_default() };
+                    set_clipboard(hwnd, &text);
+                }
+            } else if chosen == 5 {
+                if let Some((bi, _, _)) = tool_opt {
+                    let mut chat = CHAT.lock().unwrap();
+                    if let Some(b) = chat.blocks.get_mut(bi) { b.expanded = !b.expanded; }
+                    chat.geom.clear();
+                    drop(chat);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            } else if chosen == 6 {
+                if let Some(entry) = fork_opt {
+                    send_frame(serde_json::json!({
+                        "id": cmd_id(), "type": "fork", "entryId": entry
+                    }).to_string());
+                }
+            }
             return 0;
         }
         WM_KEYDOWN => {
-            if wp == VK_ESCAPE as usize && VIEW.load(Relaxed) != 0 {
-                show_view(hwnd, if VIEW.load(Relaxed) == 2 { 1 } else { 0 });
+            let view = VIEW.load(Relaxed);
+            if wp == VK_ESCAPE as usize && view != 0 {
+                show_view(hwnd, if view == 2 { 1 } else { 0 });
                 return 0;
             }
-            if VIEW.load(Relaxed) != 0 { return 0; }
+            if view == 1 {
+                let cur = SET_FOCUS.load(Relaxed);
+                if wp == VK_DOWN as usize || (wp == VK_TAB as usize && GetKeyState(VK_SHIFT as i32) >= 0) {
+                    SET_FOCUS.store(if cur < 0 { 0 } else { (cur + 1).min(3) }, Relaxed);
+                    InvalidateRect(hwnd, null(), 0);
+                } else if wp == VK_UP as usize || wp == VK_TAB as usize {
+                    SET_FOCUS.store(if cur <= 0 { 0 } else { cur - 1 }, Relaxed);
+                    InvalidateRect(hwnd, null(), 0);
+                } else if wp == VK_RETURN as usize || wp == ' ' as usize {
+                    match cur {
+                        0 => { set_resume(!resume_on()); InvalidateRect(hwnd, null(), 0); }
+                        1 => { set_yolo(!yolo_on()); InvalidateRect(hwnd, null(), 0); }
+                        2 => { set_show_thinking(!show_thinking_on()); InvalidateRect(hwnd, null(), 0); }
+                        3 => show_view(hwnd, 2),
+                        _ => {}
+                    }
+                }
+                return 0;
+            }
+            if view != 0 { return 0; }
             if wp == 'C' as usize && GetKeyState(VK_CONTROL as i32) < 0 {
                 let has_sel = { let chat = CHAT.lock().unwrap(); sel_range(&chat).is_some() };
                 if has_sel { copy_selection(hwnd); } else { copy_all(hwnd); }
@@ -2198,8 +3156,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             if IsWindowVisible(hwnd) == 0 || (GetWindowLongW(hwnd, GWL_STYLE) as u32) & WS_MINIMIZE != 0 {
                 show_agent(hwnd);
             } else {
-                ShowWindow(hwnd, SW_MINIMIZE);
+                save_geometry(hwnd);
+                ShowWindow(hwnd, SW_HIDE);
             }
+            return 0;
+        }
+        WM_SHOW_AGENT => {
+            show_agent(hwnd);
             return 0;
         }
         WM_TRAY => {
@@ -2233,6 +3196,47 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
+unsafe extern "system" fn toast_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut cr);
+            let p = pal();
+            let bg = CreateSolidBrush(mix(p.bg, p.text, 0.05));
+            FillRect(dc, &cr, bg);
+            DeleteObject(bg as HGDIOBJ);
+            let bar = CreateSolidBrush(p.accent);
+            let br = RECT { left: 0, top: 0, right: 4, bottom: cr.bottom };
+            FillRect(dc, &br, bar);
+            DeleteObject(bar as HGDIOBJ);
+            let border = CreateSolidBrush(p.line);
+            FrameRect(dc, &cr, border);
+            DeleteObject(border as HGDIOBJ);
+            draw_label(dc, font_handle(&FONT_BOLD), p.text, "WinRust Agent", 16, 10, cr.right - 28, 22);
+            let msg = TOAST_MSG.lock().unwrap().clone();
+            draw_label(dc, font_handle(&FONT_SMALL), p.dim, &msg, 16, 34, cr.right - 28, 32);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            let main = MAIN_HWND.load(Relaxed) as HWND;
+            if !main.is_null() { show_agent(main); }
+            ShowWindow(hwnd, SW_HIDE);
+            KillTimer(hwnd, TOAST_TIMER);
+            return 0;
+        }
+        WM_TIMER if wp == TOAST_TIMER => {
+            ShowWindow(hwnd, SW_HIDE);
+            KillTimer(hwnd, TOAST_TIMER);
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wp, lp)
+}
+
 unsafe fn register_wide(class_name: &str) -> Vec<u16> {
     let cname = wide(class_name);
     let wc = WNDCLASSEXW {
@@ -2253,8 +3257,33 @@ unsafe fn register_wide(class_name: &str) -> Vec<u16> {
 fn main() {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _mutex = CreateMutexW(null(), 0, wide("Local\\WinRustAgent").as_ptr());
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if !_mutex.is_null() { CloseHandle(_mutex); }
+            let cls = wide("WinRustAgent");
+            let existing = FindWindowW(cls.as_ptr(), null());
+            if !existing.is_null() { PostMessageW(existing, WM_SHOW_AGENT, 0, 0); }
+            return;
+        }
+        *RECENT_MODELS.lock().unwrap() = load_recent_models();
         TASKBAR_MSG.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Relaxed);
         let class = register_wide("WinRustAgent");
+        // borderless topmost toast for "turn complete while hidden" under the WinRust shell
+        let tclass = wide("WinRustAgentToast");
+        let inst = GetModuleHandleW(null_mut());
+        let twc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(toast_proc),
+            hInstance: inst,
+            hCursor: LoadCursorW(null_mut(), IDC_HAND),
+            lpszClassName: tclass.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        RegisterClassExW(&twc);
+        let toast = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, tclass.as_ptr(),
+            wide("WinRust Agent").as_ptr(), WS_POPUP, 0, 0, 320, 76, null_mut(), null_mut(), inst, null());
+        TOAST_HWND.store(toast as isize, Relaxed);
         let style = WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_CLIPCHILDREN;
         let hwnd = CreateWindowExW(WS_EX_APPWINDOW, class.as_ptr(), wide("WinRust Agent").as_ptr(), style,
             CW_USEDEFAULT, CW_USEDEFAULT, 440, 660, null_mut(), null_mut(), GetModuleHandleW(null_mut()), null());
