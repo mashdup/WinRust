@@ -62,6 +62,7 @@ const TITLE_H: i32 = 34;
 const ID_MIN: i32 = 105;
 const ID_MAX: i32 = 106;
 const ID_CLOSE: i32 = 107;
+const ID_SETTINGS: i32 = 108;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ID_INPUT: i32 = 101;
 const ID_SEND: i32 = 102;
@@ -85,7 +86,9 @@ static FONT_MONO: AtomicIsize = AtomicIsize::new(0);
 static FONT_H1: AtomicIsize = AtomicIsize::new(0);
 static FONT_H2: AtomicIsize = AtomicIsize::new(0);
 static FONT_H3: AtomicIsize = AtomicIsize::new(0);
-static HOT_TITLE: AtomicIsize = AtomicIsize::new(0); // hover bits: 0 min, 1 max, 2 close
+static HOT_TITLE: AtomicIsize = AtomicIsize::new(0); // hover bits: 0 min, 1 max, 2 close, 3 new chat, 4 settings, 5 retry
+static VIEW: AtomicIsize = AtomicIsize::new(0); // 0 chat, 1 settings
+static FONT_ICON: AtomicIsize = AtomicIsize::new(0);
 static BRUSH_INPUT: AtomicIsize = AtomicIsize::new(0);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -331,27 +334,35 @@ fn send_prompt(text: &str) {
 // ---------- layout ----------
 
 #[derive(Clone, Copy)]
-struct Layout { conv: RECT, input: RECT, send: RECT, newb: RECT, retry: RECT, tmin: RECT, tmax: RECT, tclose: RECT }
+struct Layout {
+    conv: RECT, status: RECT, input: RECT, send: RECT,
+    newb: RECT, retry: RECT,
+    tmin: RECT, tmax: RECT, tclose: RECT, tset: RECT,
+}
 
 fn layout(cw: i32, ch: i32) -> Layout {
     let pad = 10;
     let gap = 8;
     let input_h = 46;
-    let send_w = 78;
-    let small_h = 24;
-    let new_w = 92;
-    let retry_w = 72;
-    let toolbar_y = ch - pad - input_h - gap - small_h;
+    let send_w = input_h; // square icon button
+    let status_h = 22;
+    let retry_w = 78;
+    let new_w = 88;
     let bw = 44;
+    let status_y = ch - pad - input_h - gap - status_h;
+    let tclose = RECT { left: cw - bw, top: 0, right: cw, bottom: TITLE_H };
+    let tmax = RECT { left: cw - 2 * bw, top: 0, right: cw - bw, bottom: TITLE_H };
+    let tmin = RECT { left: cw - 3 * bw, top: 0, right: cw - 2 * bw, bottom: TITLE_H };
+    let tset = RECT { left: cw - 4 * bw, top: 0, right: cw - 3 * bw, bottom: TITLE_H };
+    let new_right = tset.left - 8;
     Layout {
-        conv: RECT { left: 0, top: TITLE_H, right: cw, bottom: toolbar_y - 6 },
+        conv: RECT { left: 0, top: TITLE_H, right: cw, bottom: status_y - 6 },
+        status: RECT { left: pad, top: status_y, right: cw - pad, bottom: status_y + status_h },
         input: RECT { left: pad, top: ch - pad - input_h, right: cw - pad - send_w - gap, bottom: ch - pad },
         send: RECT { left: cw - pad - send_w, top: ch - pad - input_h, right: cw - pad, bottom: ch - pad },
-        newb: RECT { left: pad, top: toolbar_y, right: pad + new_w, bottom: toolbar_y + small_h },
-        retry: RECT { left: pad + new_w + 8, top: toolbar_y, right: pad + new_w + 8 + retry_w, bottom: toolbar_y + small_h },
-        tclose: RECT { left: cw - bw, top: 0, right: cw, bottom: TITLE_H },
-        tmax: RECT { left: cw - 2 * bw, top: 0, right: cw - bw, bottom: TITLE_H },
-        tmin: RECT { left: cw - 3 * bw, top: 0, right: cw - 2 * bw, bottom: TITLE_H },
+        newb: RECT { left: new_right - new_w, top: (TITLE_H - 24) / 2, right: new_right, bottom: (TITLE_H - 24) / 2 + 24 },
+        retry: RECT { left: cw - pad - retry_w, top: status_y, right: cw - pad, bottom: status_y + status_h },
+        tmin, tmax, tclose, tset,
     }
 }
 
@@ -393,6 +404,9 @@ unsafe fn apply_theme(hwnd: HWND) {
     let glyph = CreateFontW(-11, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, gface.as_ptr());
     let oldg = FONT_GLYPH.swap(glyph as isize, Relaxed);
     if oldg != 0 { DeleteObject(oldg as HGDIOBJ); }
+    let icon = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, DEFAULT_PITCH as u32, gface.as_ptr());
+    let oldi = FONT_ICON.swap(icon as isize, Relaxed);
+    if oldi != 0 { DeleteObject(oldi as HGDIOBJ); }
     let corner: i32 = 2; // DWMWCP_ROUND
     DwmSetWindowAttribute(hwnd, 33, (&corner as *const i32).cast(), 4);
     // no DWM border: a borderless window still gets a 1px frame line from the system otherwise
@@ -489,6 +503,13 @@ unsafe fn draw_label(dc: HDC, font: HFONT, color: u32, text: &str, x: i32, y: i3
     let w = wide(text);
     DrawTextW(dc, w.as_ptr(), -1, &mut rc, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     SelectObject(dc, old);
+}
+
+unsafe fn text_measure(dc: HDC, text: &str) -> i32 {
+    let w: Vec<u16> = text.encode_utf16().collect();
+    let mut sz: SIZE = std::mem::zeroed();
+    GetTextExtentPoint32W(dc, w.as_ptr(), w.len() as i32, &mut sz);
+    sz.cx
 }
 
 unsafe fn line_height(dc: HDC, font: HFONT) -> i32 {
@@ -655,6 +676,180 @@ fn hit_test(chat: &Chat, pt: POINT) -> Option<SelPos> {
     Some(SelPos { block: last_i, ch: end_of(last_i) })
 }
 
+// ---------- settings screen ----------
+
+fn config_dir() -> PathBuf {
+    let d = appdata().join("WinRust");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn yolo_on() -> bool {
+    !config_dir().join("agent-safe.txt").exists()
+}
+
+fn set_yolo(on: bool) {
+    let p = config_dir().join("agent-safe.txt");
+    if on { let _ = std::fs::remove_file(p); } else { let _ = std::fs::write(p, "1"); }
+}
+
+fn resume_on() -> bool {
+    !config_dir().join("agent-no-resume.txt").exists()
+}
+
+fn set_resume(on: bool) {
+    let p = config_dir().join("agent-no-resume.txt");
+    if on { let _ = std::fs::remove_file(p); } else { let _ = std::fs::write(p, "1"); }
+}
+
+#[derive(Clone, Copy)]
+struct SettingsLayout { panel: RECT, row_resume: RECT, row_yolo: RECT }
+
+fn settings_layout(cw: i32, ch: i32) -> SettingsLayout {
+    let pad = 18;
+    let left = pad;
+    let right = (cw - pad - 6).max(left + 120);
+    let rows_top = TITLE_H + 66;
+    let row_h = 50;
+    SettingsLayout {
+        panel: RECT { left, top: TITLE_H + 12, right, bottom: ch - pad },
+        row_resume: RECT { left, top: rows_top, right, bottom: rows_top + row_h },
+        row_yolo: RECT { left, top: rows_top + row_h, right, bottom: rows_top + 2 * row_h },
+    }
+}
+
+unsafe fn draw_toggle_row(dc: HDC, r: &RECT, title: &str, desc: &str, on: bool) {
+    let p = pal();
+    let switch_w = 40;
+    let tw = (r.right - r.left - switch_w - 14).max(60);
+    draw_label(dc, font_handle(&FONT_UI), p.text, title, r.left, r.top, tw, 22);
+    draw_label(dc, font_handle(&FONT_SMALL), p.dim, desc, r.left, r.top + 22, tw, 18);
+    let sw = 40;
+    let sh = 22;
+    let x = r.right - sw;
+    let y = r.top + (r.bottom - r.top - sh) / 2;
+    let track = if on { p.accent } else { mix(p.bg, p.text, 0.18) };
+    let b = CreateSolidBrush(track);
+    let pen = CreatePen(PS_SOLID as i32, 1, track);
+    let oldb = SelectObject(dc, b as HGDIOBJ);
+    let oldp = SelectObject(dc, pen as HGDIOBJ);
+    RoundRect(dc, x, y, x + sw, y + sh, sh, sh);
+    SelectObject(dc, oldp);
+    SelectObject(dc, oldb);
+    DeleteObject(pen as HGDIOBJ);
+    DeleteObject(b as HGDIOBJ);
+    let kd = 16;
+    let kx = if on { x + sw - 3 - kd } else { x + 3 };
+    let kb = CreateSolidBrush(rgb(255, 255, 255));
+    let kpen = CreatePen(PS_SOLID as i32, 1, rgb(255, 255, 255));
+    let oldb = SelectObject(dc, kb as HGDIOBJ);
+    let oldp = SelectObject(dc, kpen as HGDIOBJ);
+    Ellipse(dc, kx, y + 3, kx + kd, y + 19);
+    SelectObject(dc, oldp);
+    SelectObject(dc, oldb);
+    DeleteObject(kpen as HGDIOBJ);
+    DeleteObject(kb as HGDIOBJ);
+    let sep = CreateSolidBrush(p.line);
+    let line = RECT { left: r.left, top: r.bottom - 1, right: r.right, bottom: r.bottom };
+    FillRect(dc, &line, sep);
+    DeleteObject(sep as HGDIOBJ);
+}
+
+unsafe fn paint_settings(mem: HDC, cw: i32, ch: i32) {
+    let p = pal();
+    let sl = settings_layout(cw, ch);
+    let small = font_handle(&FONT_SMALL);
+    let ui = font_handle(&FONT_UI);
+    let h2 = font_handle(&FONT_H2);
+    let left = sl.panel.left;
+    let width = sl.panel.right - sl.panel.left;
+
+    draw_label(mem, h2, p.text, t!("Настройки", "Settings"), left, TITLE_H + 12, width, 30);
+
+    let sec1 = sl.row_resume.top - 20;
+    draw_label(mem, small, p.dim, t!("АГЕНТ", "AGENT"), left, sec1, width, 18);
+    draw_toggle_row(mem, &sl.row_resume,
+        t!("Продолжать последний чат", "Resume last conversation"),
+        t!("При запуске открывать предыдущую сессию", "Reopen the previous session on launch"),
+        resume_on());
+    draw_toggle_row(mem, &sl.row_yolo,
+        t!("Инструменты без подтверждения", "Allow tools without asking"),
+        t!("Запускать pi с --yolo, без диалогов подтверждения", "Run pi with --yolo, no approval prompts"),
+        yolo_on());
+    draw_label(mem, small, p.dim,
+        t!("Изменения вступят в силу при следующем запуске pi.", "Changes apply the next time pi starts."),
+        left, sl.row_yolo.bottom + 6, width, 18);
+
+    let sec2 = sl.row_yolo.bottom + 38;
+    draw_label(mem, small, p.dim, "PI", left, sec2, width, 18);
+    let card = RECT { left, top: sec2 + 20, right: sl.panel.right, bottom: (sec2 + 20 + 108).min(ch - 12) };
+    if card.bottom > card.top + 30 {
+        let b = CreateSolidBrush(mix(p.bg, p.text, 0.035));
+        let pen = CreatePen(PS_SOLID as i32, 1, p.line);
+        let oldb = SelectObject(mem, b as HGDIOBJ);
+        let oldp = SelectObject(mem, pen as HGDIOBJ);
+        RoundRect(mem, card.left, card.top, card.right, card.bottom, 10, 10);
+        SelectObject(mem, oldp);
+        SelectObject(mem, oldb);
+        DeleteObject(pen as HGDIOBJ);
+        DeleteObject(b as HGDIOBJ);
+        let (st_model, st_ctx, st_win) = STATUS.lock().unwrap().clone();
+        let ctx = if st_ctx > 0 || st_win > 0 { format!("{} / {}", fmt_tokens(st_ctx), fmt_tokens(st_win)) } else { "—".to_string() };
+        let model = if st_model.is_empty() { "—".to_string() } else { st_model };
+        let exe = pi_exe();
+        let mut exe_s = exe.display().to_string();
+        if !exe.exists() {
+            exe_s.push_str(" (");
+            exe_s.push_str(t!("не найден", "not found"));
+            exe_s.push(')');
+        }
+        let rows: [(&str, String); 3] = [
+            (t!("Исполняемый файл", "Executable"), exe_s),
+            (t!("Модель", "Model"), model),
+            (t!("Контекст", "Context"), ctx),
+        ];
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let ry = card.top + 6 + i as i32 * 32;
+            if ry + 28 > card.bottom { break; }
+            if i > 0 {
+                let sep = CreateSolidBrush(p.line);
+                let r = RECT { left: card.left + 10, top: ry - 2, right: card.right - 10, bottom: ry - 1 };
+                FillRect(mem, &r, sep);
+                DeleteObject(sep as HGDIOBJ);
+            }
+            draw_label(mem, small, p.dim, label, card.left + 12, ry, 105, 28);
+            let mut vrc = RECT { left: card.left + 120, top: ry, right: card.right - 12, bottom: ry + 28 };
+            let oldf = SelectObject(mem, ui as HGDIOBJ);
+            SetTextColor(mem, p.text);
+            SetBkMode(mem, TRANSPARENT as i32);
+            let w = wide(value);
+            DrawTextW(mem, w.as_ptr(), -1, &mut vrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(mem, oldf);
+        }
+    }
+    let foot_y = card.bottom + 10;
+    if foot_y + 18 < ch {
+        let folder = format!("{}: {}", t!("Папка настроек", "Settings folder"), appdata().join("WinRust").display());
+        draw_label(mem, small, p.dim, &folder, left, foot_y, width, 18);
+    }
+}
+
+unsafe fn show_view(hwnd: HWND, settings: bool) {
+    VIEW.store(if settings { 1 } else { 0 }, Relaxed);
+    let show = if settings { SW_HIDE } else { SW_SHOW };
+    for id in [ID_INPUT, ID_SEND, ID_RETRY] {
+        ShowWindow(GetDlgItem(hwnd, id), show);
+    }
+    let newb = GetDlgItem(hwnd, ID_NEW);
+    let lbl = if settings { t!("Назад", "Back") } else { t!("Новый чат", "New chat") };
+    SetWindowTextW(newb, wide(lbl).as_ptr());
+    if !settings {
+        CHAT.lock().unwrap().dragging = false;
+        SetFocus(GetDlgItem(hwnd, ID_INPUT));
+    }
+    InvalidateRect(hwnd, null(), 1);
+}
+
 unsafe fn paint_window(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let screen = BeginPaint(hwnd, &mut ps);
@@ -683,36 +878,48 @@ unsafe fn paint_window(hwnd: HWND) {
     DeleteObject(hl as HGDIOBJ);
     {
         let ui = font_handle(&FONT_UI);
-        let small = font_handle(&FONT_SMALL);
-        let (st_model, st_ctx, st_win) = STATUS.lock().unwrap().clone();
-        let mut right_limit = cw - 3 * 44 - 10;
-        let mut status = String::new();
-        if st_ctx > 0 || st_win > 0 { status = format!("{} / {}", fmt_tokens(st_ctx), fmt_tokens(st_win)); }
-        if !st_model.is_empty() {
-            if !status.is_empty() { status.push_str(" · "); }
-            status.push_str(&st_model);
-        }
-        let max_status = (right_limit - 14 - 120).max(0);
-        if !status.is_empty() && max_status > 40 {
-            let oldf = SelectObject(mem, small as HGDIOBJ);
-            SetTextColor(mem, p.dim);
-            SetBkMode(mem, TRANSPARENT as i32);
-            let su: Vec<u16> = status.encode_utf16().collect();
-            let mut sz: SIZE = std::mem::zeroed();
-            GetTextExtentPoint32W(mem, su.as_ptr(), su.len() as i32, &mut sz);
-            let sw = sz.cx.min(max_status);
-            let mut src = RECT { left: right_limit - sw - 4, top: 0, right: right_limit, bottom: TITLE_H };
-            DrawTextW(mem, su.as_ptr(), su.len() as i32, &mut src, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            right_limit -= sw + 14;
-            SelectObject(mem, oldf);
-        }
         let oldf = SelectObject(mem, ui as HGDIOBJ);
         SetTextColor(mem, p.text);
         SetBkMode(mem, TRANSPARENT as i32);
         let mut tbuf = vec![0u16; 256];
         let n = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32).max(0) as usize;
-        let mut trc = RECT { left: 14, top: 0, right: right_limit, bottom: TITLE_H };
+        let mut trc = RECT { left: 14, top: 0, right: (lay.newb.left - 10).max(40), bottom: TITLE_H };
         DrawTextW(mem, tbuf.as_ptr(), n as i32, &mut trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(mem, oldf);
+    }
+
+    if VIEW.load(Relaxed) != 0 {
+        paint_settings(mem, cw, ch);
+        BitBlt(screen, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old_bmp);
+        DeleteObject(bmp as HGDIOBJ);
+        DeleteDC(mem);
+        EndPaint(hwnd, &ps);
+        return;
+    }
+
+    // model / context readout directly above the input box
+    {
+        let (st_model, st_ctx, st_win) = STATUS.lock().unwrap().clone();
+        let small = font_handle(&FONT_SMALL);
+        let oldf = SelectObject(mem, small as HGDIOBJ);
+        SetBkMode(mem, TRANSPARENT as i32);
+        let mut right = lay.retry.left - 8;
+        if st_ctx > 0 || st_win > 0 {
+            let ctxt = format!("{} / {}", fmt_tokens(st_ctx), fmt_tokens(st_win));
+            let cwidth = text_measure(mem, &ctxt);
+            SetTextColor(mem, p.dim);
+            let mut crc = RECT { left: (right - cwidth).max(lay.status.left), top: lay.status.top, right, bottom: lay.status.bottom };
+            let w = wide(&ctxt);
+            DrawTextW(mem, w.as_ptr(), -1, &mut crc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            right -= cwidth + 12;
+        }
+        if !st_model.is_empty() && right > lay.status.left + 16 {
+            SetTextColor(mem, mix(p.dim, p.text, 0.35));
+            let mut mrc = RECT { left: lay.status.left, top: lay.status.top, right, bottom: lay.status.bottom };
+            let w = wide(&st_model);
+            DrawTextW(mem, w.as_ptr(), -1, &mut mrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
         SelectObject(mem, oldf);
     }
 
@@ -948,8 +1155,8 @@ unsafe fn update_status(hwnd: HWND) {
         (chat.streaming, t)
     };
     SetWindowTextW(hwnd, wide(&title).as_ptr());
-    let label = if streaming { t!("Стоп", "Stop") } else { t!("Отправить", "Send") };
-    SetWindowTextW(GetDlgItem(hwnd, ID_SEND), wide(&label).as_ptr());
+    let glyph = if streaming { "\u{E71A}" } else { "\u{E724}" };
+    SetWindowTextW(GetDlgItem(hwnd, ID_SEND), wide(glyph).as_ptr());
     InvalidateRect(hwnd, null(), 0);
 }
 
@@ -1119,11 +1326,16 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
     let p = pal();
     let id = dis.CtlID as i32;
     let title_bg = mix(p.bg, p.text, 0.035);
-    let idx = match id { ID_MIN => 0, ID_MAX => 1, ID_CLOSE => 2, _ => -1 };
+    let idx = match id {
+        ID_MIN => 0, ID_MAX => 1, ID_CLOSE => 2,
+        ID_NEW => 3, ID_SETTINGS => 4, ID_RETRY => 5,
+        _ => -1,
+    };
     let pressed = dis.itemState & ODS_SELECTED as u32 != 0;
     let is_hot = idx >= 0 && (HOT_TITLE.load(Relaxed) >> idx) & 1 != 0;
+    let is_title_glyph = matches!(id, ID_MIN | ID_MAX | ID_CLOSE | ID_SETTINGS);
     // clear the whole item rect with what sits behind the rounded shape (kills the white native corners)
-    let under = if idx >= 0 { title_bg } else { p.bg };
+    let under = if is_title_glyph || id == ID_NEW { title_bg } else { p.bg };
     let ub = CreateSolidBrush(under);
     FillRect(dis.hDC, &dis.rcItem, ub);
     DeleteObject(ub as HGDIOBJ);
@@ -1131,10 +1343,13 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
     let n = GetWindowTextW(dis.hwndItem, tmp.as_mut_ptr(), 64);
     let label = String::from_utf16_lossy(&tmp[..n.max(0) as usize]);
 
-    if idx >= 0 {
-        // custom title bar buttons: a glyph, full-cell hover, red close
+    if is_title_glyph {
+        // custom title bar buttons: a glyph, full-cell hover, red close, active setting
+        let active_settings = id == ID_SETTINGS && VIEW.load(Relaxed) != 0;
         let (bg, fg) = if id == ID_CLOSE {
             if is_hot || pressed { (rgb(232, 17, 35), rgb(255, 255, 255)) } else { (under, p.text) }
+        } else if active_settings {
+            if is_hot || pressed { (mix(under, p.accent, 0.30), p.accent) } else { (mix(under, p.accent, 0.20), p.accent) }
         } else if pressed { (mix(under, p.text, 0.20), p.text) }
         else if is_hot { (mix(under, p.text, 0.12), p.text) }
         else { (under, p.text) };
@@ -1153,10 +1368,33 @@ unsafe fn draw_owner_button(dis: &DRAWITEMSTRUCT) {
         return;
     }
 
-    let (bg, fg) = if id == ID_SEND {
-        (if pressed { mix(p.accent, 0, 0.25) } else { p.accent }, contrast_fg(p.accent))
-    } else if pressed { (p.active, p.text) }
-    else { (mix(p.bg, p.text, 0.08), p.text) };
+    if id == ID_SEND {
+        // square accent icon button: paper plane / stop square
+        let bg = if pressed { mix(p.accent, 0, 0.25) } else { p.accent };
+        let b = CreateSolidBrush(bg);
+        let pen = CreatePen(PS_SOLID as i32, 1, bg);
+        let oldpen = SelectObject(dis.hDC, pen as HGDIOBJ);
+        SelectObject(dis.hDC, b as HGDIOBJ);
+        let r = dis.rcItem;
+        let rad = 12;
+        RoundRect(dis.hDC, r.left, r.top, r.right, r.bottom, rad, rad);
+        SelectObject(dis.hDC, oldpen);
+        DeleteObject(pen as HGDIOBJ);
+        DeleteObject(b as HGDIOBJ);
+        let old = SelectObject(dis.hDC, font_handle(&FONT_ICON) as HGDIOBJ);
+        SetTextColor(dis.hDC, contrast_fg(p.accent));
+        SetBkMode(dis.hDC, TRANSPARENT as i32);
+        let w = wide(&label);
+        let mut rc = r;
+        DrawTextW(dis.hDC, w.as_ptr(), -1, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(dis.hDC, old);
+        return;
+    }
+
+    // secondary pill: New chat / Back in the header, Retry above the input
+    let (bg, fg) = if pressed { (mix(under, p.text, 0.20), p.text) }
+    else if is_hot { (mix(under, p.text, 0.12), p.text) }
+    else { (mix(under, p.text, 0.07), p.text) };
     let old = SelectObject(dis.hDC, font_handle(&FONT_SMALL) as HGDIOBJ);
     let b = CreateSolidBrush(bg);
     let pen = CreatePen(PS_SOLID as i32, 1, p.line);
@@ -1224,7 +1462,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let input = CreateWindowExW(0, wide("EDIT").as_ptr(), wide("").as_ptr(),
                 (WS_CHILD as i32 | WS_VISIBLE as i32 | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
                 0, 0, 10, 10, hwnd, ID_INPUT as *mut c_void, inst, null());
-            let send = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("Send").as_ptr(),
+            let send = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("\u{E724}").as_ptr(),
                 (WS_CHILD as i32 | WS_VISIBLE as i32 | BS_OWNERDRAW) as u32,
                 0, 0, 10, 10, hwnd, ID_SEND as *mut c_void, inst, null());
             let newb = CreateWindowExW(0, wide("BUTTON").as_ptr(), wide("New chat").as_ptr(),
@@ -1235,16 +1473,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0, 0, 10, 10, hwnd, ID_RETRY as *mut c_void, inst, null());
             SetWindowTextW(newb, wide(t!("Новый чат", "New chat")).as_ptr());
             SetWindowTextW(retry, wide(t!("Повторить", "Retry")).as_ptr());
-            SetWindowTextW(send, wide(t!("Отправить", "Send")).as_ptr());
             let mk_title_btn = |glyph: &str, id: i32| CreateWindowExW(0, wide("BUTTON").as_ptr(), wide(glyph).as_ptr(),
                 (WS_CHILD as i32 | WS_VISIBLE as i32 | BS_OWNERDRAW) as u32,
                 0, 0, 10, 10, hwnd, id as *mut c_void, inst, null());
+            let _ = send;
             let tmin = mk_title_btn("\u{E921}", ID_MIN);
             let tmax = mk_title_btn("\u{E922}", ID_MAX);
             let tclose = mk_title_btn("\u{E8BB}", ID_CLOSE);
+            let tset = mk_title_btn("\u{E713}", ID_SETTINGS);
             SetWindowSubclass(tmin, Some(title_sub), 0, 0);
             SetWindowSubclass(tmax, Some(title_sub), 1, 0);
             SetWindowSubclass(tclose, Some(title_sub), 2, 0);
+            SetWindowSubclass(newb, Some(title_sub), 3, 0);
+            SetWindowSubclass(tset, Some(title_sub), 4, 0);
+            SetWindowSubclass(retry, Some(title_sub), 5, 0);
+            let _ = tset;
             let _ = input;
             apply_theme(hwnd);
             let cue = wide(t!("Спросить pi…", "Ask pi…"));
@@ -1318,6 +1561,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
                 mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
             }
+            mmi.ptMinTrackSize.x = 380;
+            mmi.ptMinTrackSize.y = 420;
             return 0;
         }
         WM_SIZE => {
@@ -1334,6 +1579,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             mv(GetDlgItem(hwnd, ID_MIN), lay.tmin);
             mv(GetDlgItem(hwnd, ID_MAX), lay.tmax);
             mv(GetDlgItem(hwnd, ID_CLOSE), lay.tclose);
+            mv(GetDlgItem(hwnd, ID_SETTINGS), lay.tset);
             let zoomed = IsZoomed(hwnd) != 0;
             SetWindowTextW(GetDlgItem(hwnd, ID_MAX), wide(if zoomed { "\u{E923}" } else { "\u{E922}" }).as_ptr());
             InvalidateRect(hwnd, null(), 0);
@@ -1369,19 +1615,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                     }
                     ID_NEW => {
-                        send_frame(serde_json::json!({ "id": cmd_id(), "type": "new_session" }).to_string());
-                        send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
-                        let mut chat = CHAT.lock().unwrap();
-                        chat.blocks.clear();
-                        chat.streaming = false;
-                        chat.scroll = 0;
-                        chat.stick = true;
-                        chat.sel_anchor = None;
-                        chat.sel_focus = None;
-                        chat.dragging = false;
-                        chat.geom.clear();
-                        drop(chat);
-                        update_status(hwnd);
+                        if VIEW.load(Relaxed) != 0 {
+                            show_view(hwnd, false);
+                        } else {
+                            send_frame(serde_json::json!({ "id": cmd_id(), "type": "new_session" }).to_string());
+                            send_frame(serde_json::json!({ "id": cmd_id(), "type": "get_state" }).to_string());
+                            let mut chat = CHAT.lock().unwrap();
+                            chat.blocks.clear();
+                            chat.streaming = false;
+                            chat.scroll = 0;
+                            chat.stick = true;
+                            chat.sel_anchor = None;
+                            chat.sel_focus = None;
+                            chat.dragging = false;
+                            chat.geom.clear();
+                            drop(chat);
+                            update_status(hwnd);
+                        }
+                    }
+                    ID_SETTINGS => {
+                        let open = VIEW.load(Relaxed) == 0;
+                        show_view(hwnd, open);
                     }
                     ID_RETRY => {
                         send_frame(serde_json::json!({ "id": cmd_id(), "type": "retry" }).to_string());
@@ -1397,6 +1651,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_MOUSEWHEEL => {
+            if VIEW.load(Relaxed) != 0 { return 0; }
             let delta = ((wp >> 16) as i16) as i32;
             let mut chat = CHAT.lock().unwrap();
             chat.stick = false;
@@ -1410,6 +1665,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(hwnd, &mut cr);
+            if VIEW.load(Relaxed) != 0 {
+                let sl = settings_layout(cr.right, cr.bottom);
+                let inside = |r: &RECT| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom;
+                if inside(&sl.row_resume) {
+                    set_resume(!resume_on());
+                    InvalidateRect(hwnd, null(), 0);
+                } else if inside(&sl.row_yolo) {
+                    set_yolo(!yolo_on());
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
             let lay = layout(cr.right, cr.bottom);
             if pt.x >= lay.conv.left && pt.x < lay.conv.right && pt.y >= lay.conv.top && pt.y < lay.conv.bottom {
                 let mut chat = CHAT.lock().unwrap();
@@ -1453,6 +1720,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_LBUTTONDBLCLK => {
+            if VIEW.load(Relaxed) != 0 { return 0; }
             let pt = POINT { x: (lp & 0xFFFF) as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
             let mut chat = CHAT.lock().unwrap();
             if let Some(pos) = hit_test(&chat, pt) {
@@ -1483,6 +1751,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_RBUTTONUP => {
+            if VIEW.load(Relaxed) != 0 { return 0; }
             let has_sel = { let chat = CHAT.lock().unwrap(); sel_range(&chat).is_some() };
             let menu = CreatePopupMenu();
             let m_copy = wide(t!("Копировать", "Copy"));
@@ -1499,6 +1768,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0;
         }
         WM_KEYDOWN => {
+            if wp == VK_ESCAPE as usize && VIEW.load(Relaxed) != 0 {
+                show_view(hwnd, false);
+                return 0;
+            }
+            if VIEW.load(Relaxed) != 0 { return 0; }
             if wp == 'C' as usize && GetKeyState(VK_CONTROL as i32) < 0 {
                 let has_sel = { let chat = CHAT.lock().unwrap(); sel_range(&chat).is_some() };
                 if has_sel { copy_selection(hwnd); } else { copy_all(hwnd); }
