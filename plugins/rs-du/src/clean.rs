@@ -87,7 +87,8 @@ fn projects(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char) -> (
     let (mut out, mut bytes) = (vec![], 0);
     for &id in &cands {
         let (mut p, mut nested) = (recs[&id].parent, false);
-        for _ in 0..128 { if cands.contains(&p) { nested = true; break; } if p == ROOT { break; } p = match recs.get(&p) { Some(x) => x.parent, None => break }; }
+        for _ in 0..128 { if cands.contains(&p) { nested = true; break; }
+            if p == ROOT { break; } p = match recs.get(&p) { Some(x) => x.parent, None => break }; }
         if nested { continue; }
         let path = path_of(recs, id, drive).0;
         // installed apps ship their own node_modules (VS Code, Discord, Node, Unity...): deleting those breaks them
@@ -143,11 +144,12 @@ fn vt() -> bool {
 /// Enter = defaults, "a" = everything, "n" = nothing, numbers (1-based, any separator) = defaults plus those.
 fn select(s: &str, sel: &mut [bool]) {
     match s.trim().to_lowercase().as_str() {
-        "n" | "q" => sel.fill(false),
+        "" => {}
         "a" => sel.fill(true),
-        t => for n in t.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse::<usize>().ok()) {
+        t if t.chars().all(|c| c.is_ascii_digit() || " ,;".contains(c)) => for n in t.split(|c: char| !c.is_ascii_digit()).filter_map(|x| x.parse::<usize>().ok()) {
             if let Some(x) = sel.get_mut(n.wrapping_sub(1)) { *x = true; }
         },
+        _ => sel.fill(false), // "n", "no", a typo: nothing is deleted unless the answer is understood
     }
 }
 
@@ -269,7 +271,7 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
     let mut sel: Vec<bool> = items.iter().map(|i| all || if safe_only { i.risk == Risk::Safe } else { i.risk != Risk::Ask }).collect();
     let sum = |sel: &[bool]| -> u64 { items.iter().zip(sel).filter(|(_, s)| **s).map(|(i, _)| i.bytes).sum() };
     println!("{}", tf!("\nМожно освободить: {} безопасно, {} всего ({} мест)", "\nYou can free: {} safely, {} in total ({} places)", ja: "\n解放できる容量: 安全なもの {}、合計 {} ({} 件)", pt: "\nVocê pode liberar: {} com segurança, {} no total ({} locais)", zh: "\n可以安全释放：{}，总计 {}（{} 处）", es: "\nPuedes liberar: {} de forma segura, {} en total ({} lugares)", de: "\nSie können {} sicher freigeben, insgesamt {} ({} Orte)", fr: "\nEspace récupérable : {} sans risque, {} au total ({} emplacements)", tr: "\nGüvenle açılabilecek alan: {}. Toplam: {} ({} konum)", tw: "\n可安全釋放：{}，總計 {}（{} 處）", human(sum(&sel)), human(items.iter().map(|i| i.bytes).sum()), items.len()));
-    let line = |p: &str| { print!("{p}"); let _ = std::io::stdout().flush(); let mut l = String::new(); let _ = std::io::stdin().read_line(&mut l); l };
+    let line = |p: &str| { print!("{p}"); let _ = std::io::stdout().flush(); let mut l = String::new(); if std::io::stdin().read_line(&mut l).unwrap_or(0) == 0 { l.push('n'); } l };
     if !apply && !ask { println!("{}", t!("(только просмотр; --apply удалит безопасное, --apply --all всё, --apply --safe только зелёное)", "(preview only; --apply deletes the safe items, --apply --all everything, --apply --safe only the green ones)", ja: "(プレビューのみ。--apply で安全な項目を削除、--apply --all ですべて、--apply --safe で緑の項目のみ)", pt: "(apenas visualização; --apply exclui os itens seguros, --apply --all tudo, --apply --safe só os verdes)", zh: "（仅预览；--apply 删除安全项，--apply --all 删除全部，--apply --safe 只删除绿色项）", es: "(solo vista previa; --apply elimina lo seguro, --apply --all todo, --apply --safe solo lo verde)", de: "(nur Vorschau; --apply löscht die sicheren Elemente, --apply --all alles, --apply --safe nur die grünen)", fr: "(aperçu uniquement ; --apply supprime les éléments sans risque, --apply --all supprime tout, --apply --safe supprime uniquement les éléments verts)", tr: "(yalnızca önizleme; --apply güvenli öğeleri, --apply --all hepsini, --apply --safe yalnızca yeşilleri siler)", tw: "（僅供預覽；--apply 刪除安全項目，--apply --all 刪除全部，--apply --safe 僅刪除綠色項目）")); return; }
     if !apply {
         select(&line(t!("Enter = очистить безопасное (зелёное и жёлтое), a = всё, 12,13 = безопасное + эти номера, n = отмена: ", "Enter = clean the safe items (green and yellow), a = everything, 12,13 = safe + these numbers, n = cancel:", ja: "Enter = 安全な項目 (緑と黄) を削除、a = すべて、12,13 = 安全な項目 + 指定番号、n = キャンセル:", pt: "Enter = limpar os itens seguros (verdes e amarelos), a = tudo, 12,13 = seguros + esses números, n = cancelar:", zh: "Enter = 清理安全项（绿色和黄色），a = 全部，12,13 = 安全项 + 这些编号，n = 取消：", es: "Enter = limpiar lo seguro (verde y amarillo), a = todo, 12,13 = lo seguro + esos números, n = cancelar:", de: "Enter = sichere Elemente bereinigen (grün und gelb), a = alles, 12,13 = sichere + diese Nummern, n = abbrechen: ", fr: "Entrée = nettoyer les éléments sans risque (verts et jaunes), a = tout, 12,13 = sans risque + ces numéros, n = annuler :", tr: "Enter = güvenli öğeleri temizle (yeşil ve sarı), a = hepsi, 12,13 = güvenliler + bu numaralar, n = iptal:", tw: "Enter = 清理安全項目（綠色與黃色）、a = 全部、12,13 = 安全項目 + 指定編號、n = 取消：")), &mut sel);
@@ -312,6 +314,7 @@ mod tests {
         select("4", &mut s); assert_eq!(s, [true, true, false, true]);
         select("3, 99,0", &mut s); assert_eq!(s, [true, true, true, true]);
         select("n", &mut s); assert_eq!(s, [false; 4]);
+        for no in ["no", "q", "нет", "exit", "1 no"] { let mut s = [true; 4]; select(no, &mut s); assert_eq!(s, [false; 4], "{no}"); }
         select("a", &mut s); assert_eq!(s, [true; 4]);
     }
 

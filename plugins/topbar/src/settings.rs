@@ -117,6 +117,7 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
         Win7 => "Windows 7",
         Win11Light => t!("Windows 11 (светлая)", "Windows 11 Light", ja: "Windows 11 ライト", pt: "Windows 11 claro", zh: "Windows 11 浅色"),
         Win11Dark => t!("Windows 11 (тёмная)", "Windows 11 Dark", ja: "Windows 11 ダーク", pt: "Windows 11 escuro", zh: "Windows 11 深色"),
+        Mac => "Oxid",
     }
 }
 
@@ -154,6 +155,10 @@ pub(crate) unsafe fn relook(moved: bool) {
 
 /// Bar transparency. Below 100 % only the background fades: the bar is then drawn with per-pixel alpha (see `present`).
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
+    // a window of Liquid Glass shows its frames with UpdateLayeredWindow itself (liquid.rs)
+    if !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null() {
+        return;
+    }
     layer(hwnd, i18n::style::bar_opacity() < 100);
 }
 
@@ -277,7 +282,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             let mut app_icons = vec![(0u32, t!("Авто", "Auto", ja: "自動", pt: "Auto", zh: "自动").to_string())];
             app_icons.extend(crate::APP_ICON_SIZES.iter().map(|&v| (v, format!("{v} px"))));
             let texts: Vec<_> = [85u32, 100, 110, 125].into_iter().map(|v| (v, pct(v))).collect();
-            vec![
+            let mut rows = vec![
                 head(t!("Положение", "Position", ja: "位置", pt: "Posição", zh: "位置", es: "Posición", tr: "Konum", tw: "位置", ko: "위치")),
                 choice(t!("Где панель", "Where the bar is", ja: "バーの位置", pt: "Onde fica a barra", zh: "任务栏位置", es: "Dónde está la barra", de: "Wo die Leiste ist", fr: "Position de la barre", tr: "Çubuk nerede dursun?", tw: "工作列所在位置", ko: "작업 표시줄 위치"), &sides, st::side(), |s| {
                     st::set_side(s);
@@ -299,6 +304,10 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     st::set_bar_size(n);
                     relook(true);
                 }),
+                toggle(t!("Длина по содержимому", "Length fits the contents", ja: "内容に合わせた幅", pt: "Comprimento conforme o conteúdo", zh: "宽度适应内容", fr: "Longueur selon le contenu"), crate::opt(Opt::FitContent) != 0, || {
+                    flip(Opt::FitContent);
+                    relook(true);
+                }),
                 choice(t!("Значки", "Icons", ja: "アイコン", pt: "Ícones", zh: "图标", es: "Iconos", de: "Symbole", fr: "Icônes", tr: "Simgeler", tw: "圖示", ko: "아이콘"), &icons, st::icon_size(), |v| {
                     st::set_icon_size(v);
                     reload_icons();
@@ -311,17 +320,39 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     second::invalidate();
                     relook(false);
                 }),
+                choice(t!("Метка запущенной программы", "Running app mark", ja: "実行中のアプリの印", pt: "Marca de app em execução", zh: "运行中应用的标记"), &[
+                    (0, t!("Полоска", "Pill", ja: "ピル", pt: "Pílula", zh: "短条").to_string()),
+                    (1, t!("Точка", "Dot", ja: "ドット", pt: "Ponto", zh: "圆点").to_string()),
+                    (2, t!("Широкая", "Wide", ja: "ワイド", pt: "Larga", zh: "长条").to_string()),
+                    (3, t!("Нет", "None", ja: "なし", pt: "Nenhuma", zh: "无").to_string()),
+                ], crate::opt(Opt::IndicatorStyle), |v| {
+                    crate::set_opt(Opt::IndicatorStyle, v);
+                    second::invalidate();
+                    relook(false);
+                }),
                 choice(t!("Текст", "Text", ja: "文字", pt: "Texto", zh: "文字", es: "Texto", fr: "Texte", tr: "Metin", tw: "文字", ko: "글자 크기"), &texts, match crate::opt(Opt::FontPct) { 0 => 100, p => p }, |v| {
                     crate::set_opt(Opt::FontPct, if v == 100 { 0 } else { v });
                     relook(false);
                 }),
-            ]
+            ];
+            if st::autohide() && !matches!(st::style(), Style::Dock | Style::Mac) {
+                rows.push(toggle(t!("Floating bar", "Floating bar", ja: "フローティングバー", pt: "Barra flutuante", zh: "悬浮任务栏", fr: "Barre flottante"), st::floating(), || {
+                    st::set_floating(!st::floating());
+                    relook(true);
+                }));
+            }
+            rows
         }
         3 => {
             let tb = |f: fn()| move || {
                 f();
                 relook(true);
             };
+            let cpu = [
+                (0, t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关").to_string()),
+                (1, "%".to_string()),
+                (2, t!("График", "Graph", ja: "グラフ", pt: "Gráfico", zh: "波形").to_string()),
+            ];
             let align = [(false, t!("По центру, как в Windows 11", "Centered, like Windows 11", ja: "中央 (Windows 11 風)", pt: "No centro, como no Windows 11", zh: "居中，如同 Windows 11", es: "Al centro (Windows 11)", de: "Zentriert wie in Windows 11", fr: "Centré, comme dans Windows 11", tr: "Windows 11 gibi ortada", tw: "置中，如同 Windows 11", ko: "가운데 정렬 (Windows 11 방식)").to_string()), (true, t!("Слева, как в Windows 10", "On the left, like Windows 10", ja: "左 (Windows 10 風)", pt: "À esquerda, como no Windows 10", zh: "靠左，如同 Windows 10", es: "A la izquierda (Windows 10)", de: "Links wie in Windows 10", fr: "À gauche, comme dans Windows 10", tr: "Windows 10 gibi solda", tw: "靠左，如同 Windows 10", ko: "왼쪽 정렬 (Windows 10 방식)").to_string())];
             let start = [(false, t!("Вместе с кнопками программ", "With the app buttons", ja: "アプリのボタンと一緒", pt: "Junto com os botões dos aplicativos", zh: "与应用按钮在一起", es: "Junto a los botones de las apps", de: "Zusammen mit den App-Schaltflächen", fr: "Avec les boutons des applications", tr: "Uygulama düğmeleriyle birlikte", tw: "與應用程式按鈕在一起", ko: "앱 버튼과 함께 배치").to_string()), (true, t!("Отдельно, в самом углу", "On its own, in the corner", ja: "単独で隅に配置", pt: "Sozinho, no canto", zh: "单独放在角落", es: "Aparte, en la esquina", de: "Für sich, in der Ecke", fr: "À part, dans le coin", tr: "Köşede tek başına", tw: "獨立放在角落", ko: "모서리에 따로 배치").to_string())];
             vec![
@@ -347,18 +378,25 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 toggle(t!("Представление задач", "Task View", ja: "タスク ビュー", pt: "Visão de Tarefas", zh: "任务视图", es: "Vista de tareas", de: "Aufgabenansicht", fr: "Affichage des tâches", tr: "Görev Görünümü", tw: "工作檢視", ko: "작업 보기"), crate::opt(Opt::NoTaskView) == 0, tb(|| flip(Opt::NoTaskView))),
                 toggle(t!("Кнопки перезагрузки и выключения", "Restart and shut down buttons", ja: "再起動とシャットダウンのボタン", pt: "Botões de reiniciar e desligar", zh: "重启和关机按钮", es: "Botones de reiniciar y apagar", de: "Schaltflächen für Neustart und Herunterfahren", fr: "Boutons Redémarrer et Arrêter", tr: "Yeniden başlat ve kapat düğmeleri", tw: "重新啟動與關機按鈕", ko: "다시 시작 및 종료 버튼"), crate::power_shown(), tb(|| crate::set_power_shown(!crate::power_shown()))),
                 toggle(t!("Баннер магазина модов в Пуске", "Mod store banner in Start", ja: "スタートの MOD ストア バナー", pt: "Faixa da loja de mods no Iniciar", zh: "开始菜单里的模组商店横幅", es: "Banner de la tienda de mods en Inicio", de: "Mod-Store-Banner im Start", fr: "Bannière de la boutique de mods dans Démarrer", tr: "Başlat'ta mod mağazası afişi", tw: "「開始」功能表中的模組商店橫幅", ko: "시작 메뉴의 모드 스토어 배너"), crate::opt(Opt::NoStore) == 0, tb(|| flip(Opt::NoStore))),
+                toggle(t!("Пуск плиткой, как в Windows 11", "Start as a grid, like Windows 11", ja: "スタートをグリッド表示 (Windows 11 風)", pt: "Iniciar em grade, como no Windows 11", zh: "开始菜单网格布局，如同 Windows 11"), crate::opt(Opt::StartGrid) != 0, tb(|| flip(Opt::StartGrid))),
+                toggle(t!("Число непрочитанных у Discord", "Discord's unread count", ja: "Discord の未読数", pt: "Contagem de não lidas do Discord", zh: "Discord 未读数"), crate::opt(Opt::NoDiscordCount) == 0, tb(|| flip(Opt::NoDiscordCount))),
                 toggle(t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘", es: "Teclado táctil", de: "Touchtastatur", fr: "Clavier tactile", tr: "Dokunmatik klavye", tw: "觸控式鍵盤", ko: "터치 키보드"), crate::opt(Opt::Keyboard) != 0, tb(|| flip(Opt::Keyboard))),
                 // Windows 10's "Always show all icons" is its default, Windows 11's per-icon choices seed the list instead
                 toggle(t!("Все значки трея на панели", "Every tray icon on the bar", ja: "すべてのトレイ アイコンをバーに表示", pt: "Todos os ícones da bandeja na barra", zh: "所有托盘图标都显示在任务栏上"), st::tray_all(), tb(|| st::set_tray_all(!st::tray_all()))),
                 // this window stays one right click on the bar away
                 toggle(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮", es: "Engranaje de configuración", de: "Zahnrad für Einstellungen", fr: "Engrenage des paramètres", tr: "Ayar dişlisi", tw: "設定齒輪圖示", ko: "설정 톱니바퀴"), crate::opt(Opt::NoGear) == 0, tb(|| flip(Opt::NoGear))).hint(t!("эти настройки есть и по ПКМ на панели", "also on right-click on the bar", ja: "バーの右クリックでも開けます", pt: "também no botão direito da barra", zh: "右键任务栏也可打开", es: "también con clic derecho en la barra", de: "auch per Rechtsklick auf die Leiste", fr: "également par clic droit sur la barre", tr: "çubuğun sağ tık menüsünde de var", tw: "在工作列上按右鍵也可開啟", ko: "작업 표시줄을 우클릭해도 열 수 있습니다")),
                 head(t!("Виджеты", "Widgets", ja: "ウィジェット", pt: "Widgets", zh: "小组件", tr: "Araçlar", tw: "小工具", ko: "위젯")),
-                toggle(t!("Загрузка процессора", "Processor load", ja: "CPU 使用率", pt: "Uso do processador", zh: "处理器占用", es: "Carga del procesador", de: "Prozessorauslastung", fr: "Charge du processeur", tr: "İşlemci yükü", tw: "處理器使用率", ko: "CPU 사용량"), crate::opt(Opt::CpuWidget) != 0, tb(|| {
-                    flip(Opt::CpuWidget);
+                choice(t!("Загрузка процессора", "Processor load", ja: "CPU 使用率", pt: "Uso do processador", zh: "处理器占用", es: "Carga del procesador", de: "Prozessorauslastung", fr: "Charge du processeur", tr: "İşlemci yükü", tw: "處理器使用率", ko: "CPU 사용량"), &cpu, crate::opt(Opt::CpuWidget), |v| {
+                    crate::set_opt(Opt::CpuWidget, v);
                     crate::widgets::poll();
-                })),
+                    relook(true);
+                }),
                 toggle(t!("Занятая память", "Memory in use", ja: "メモリ使用率", pt: "Memória em uso", zh: "内存占用", es: "Memoria en uso", de: "Belegter Arbeitsspeicher", fr: "Mémoire utilisée", tr: "Kullanılan bellek", tw: "記憶體使用率", ko: "메모리 사용량"), crate::opt(Opt::MemWidget) != 0, tb(|| {
                     flip(Opt::MemWidget);
+                    crate::widgets::poll();
+                })),
+                toggle(t!("Скорость сети", "Network speed", ja: "ネットワーク速度", pt: "Velocidade da rede", zh: "网速", es: "Velocidad de red", de: "Netzwerkgeschwindigkeit", fr: "Débit réseau", tr: "Ağ hızı", tw: "網路速度", ko: "네트워크 속도"), crate::opt(Opt::NetWidget) != 0, tb(|| {
+                    flip(Opt::NetWidget);
                     crate::widgets::poll();
                 })),
             ]
@@ -379,7 +417,8 @@ unsafe fn rows(s: usize) -> Vec<Row> {
             toggle(t!("Панель каждого монитора: только его окна", "Each bar shows only its monitor's windows", ja: "各モニターのバーはそのモニターのウィンドウだけ", pt: "Cada barra mostra só as janelas do seu monitor", zh: "每个任务栏只显示本显示器的窗口", es: "Cada barra muestra solo las ventanas de su monitor", de: "Jede Leiste zeigt nur die Fenster ihres Monitors", fr: "Chaque barre affiche uniquement les fenêtres de son écran", tr: "Her çubuk yalnızca kendi ekranının pencerelerini gösterir", tw: "每個工作列僅顯示該顯示器的視窗", ko: "각 모니터의 작업 표시줄에 해당 모니터의 창만 표시"), crate::opt(Opt::OwnMonitor) != 0, || flip(Opt::OwnMonitor)),
             toggle(t!("Alt+Tab показывает окна только своего монитора", "Alt+Tab shows only the windows of its monitor", ja: "Alt+Tab はそのモニターのウィンドウだけを表示", pt: "Alt+Tab mostra só as janelas do próprio monitor", zh: "Alt+Tab 只显示本显示器上的窗口", es: "Alt+Tab muestra solo las ventanas de su monitor", de: "Alt+Tab zeigt nur die Fenster des eigenen Monitors", fr: "Alt+Tab affiche uniquement les fenêtres de l’écran concerné", tr: "Alt+Tab yalnızca bulunduğu ekranın pencerelerini gösterir", tw: "Alt+Tab 僅顯示目前顯示器的視窗", ko: "Alt+Tab에 현재 모니터의 창만 표시"), st::alttab_per_monitor(), || st::set_alttab_per_monitor(!st::alttab_per_monitor())),
             toggle(t!("Клик по кнопке с несколькими окнами показывает превью", "Clicking a button with several windows shows previews", ja: "複数ウィンドウのボタンをクリックするとプレビュー", pt: "Clicar num botão com várias janelas mostra miniaturas", zh: "点击多窗口按钮时显示预览", es: "Hacer clic en un botón con varias ventanas muestra vistas previas", de: "Ein Klick auf eine Schaltfläche mit mehreren Fenstern zeigt Vorschauen", fr: "Cliquer sur un bouton associé à plusieurs fenêtres affiche leurs aperçus", tr: "Birden çok penceresi olan düğmeye tıklayınca önizlemeleri göster", tw: "按一下包含多個視窗的按鈕時顯示預覽", ko: "여러 창이 있는 단추를 클릭하면 미리 보기 표시"), crate::opt(Opt::ClickPreview) != 0, || flip(Opt::ClickPreview)),
-            toggle(t!("PrtSc снимает выбранную область", "PrtSc captures a region", ja: "PrtSc で範囲を切り取る", pt: "PrtSc captura uma região", zh: "PrtSc 截取所选区域", es: "ImprPant captura una región", de: "PrtSc erfasst einen Bereich", fr: "PrtSc capture une zone", tr: "PrtSc bir bölgeyi yakalar", tw: "按 PrtSc 擷取選取區域", ko: "PrtSc 키로 선택 영역 캡처"), crate::opt(Opt::PrtScRegion) != 0, || flip(Opt::PrtScRegion)),
+            toggle(t!("PrtSc снимает выбранную область", "PrtSc captures a region", ja: "PrtSc で範囲を切り取る", pt: "PrtSc captura uma região", zh: "PrtSc 截取所选区域", es: "ImprPant captura una región", de: "PrtSc erfasst einen Bereich", fr: "PrtSc capture une zone", tr: "PrtSc bir bölgeyi yakalar", tw: "按 PrtSc 擷取選取區域", ko: "PrtSc 키로 선택 영역 캡처"), crate::prtsc_region(), || crate::set_opt(Opt::PrtScRegion, if crate::prtsc_region() { 2 } else { 1 })).hint(t!("Кнопка острова тоже", "Island button too", ja: "アイランドのボタンも", pt: "Botão da ilha também", zh: "岛按钮也适用", es: "También el botón de la isla", de: "Auch die Insel-Schaltfläche", fr: "Aussi le bouton de l’île", tr: "Ada düğmesi de", tw: "島嶼按鈕也適用", ko: "아일랜드 버튼도")),
+            toggle(t!("Перехватывать Win+Shift+S / PrtSc", "Intercept Win+Shift+S / PrtSc", ja: "Win+Shift+S / PrtSc を横取り", zh: "接管 Win+Shift+S / PrtSc"), crate::opt(Opt::NoSnip) == 0, || flip(Opt::NoSnip)),
             toggle(t!("«Завершить процесс» в меню значка", "End process in the app menu", ja: "アプリのメニューに「プロセスを終了」", pt: "Finalizar processo no menu do app", zh: "应用菜单中显示“结束进程”", es: "Finalizar proceso en el menú de la app", fr: "Terminer le processus dans le menu de l’application", ko: "앱 메뉴에 '프로세스 종료' 표시"), crate::opt(Opt::NoKill) == 0, || flip(Opt::NoKill)),
             toggle(t!("Крупные карточки Alt+Tab", "Large Alt+Tab cards", ja: "Alt+Tab のカードを大きく", pt: "Cartões grandes no Alt+Tab", zh: "Alt+Tab 大卡片", es: "Tarjetas de Alt+Tab grandes", de: "Große Alt+Tab-Karten", fr: "Grandes vignettes Alt+Tab", tr: "Büyük Alt+Tab kartları", tw: "大型 Alt+Tab 卡片", ko: "Alt+Tab 미리 보기 크게 표시"), crate::opt(Opt::BigAltTab) != 0, || flip(Opt::BigAltTab)),
             toggle(t!("Alt+Tab: выбор окна мышью при наведении", "Alt+Tab: hovering picks a window", ja: "Alt+Tab: ポインターを重ねて選択", pt: "Alt+Tab: passar o mouse seleciona", zh: "Alt+Tab：鼠标悬停即选中", es: "Alt+Tab: pasar el ratón elige una ventana", de: "Alt+Tab: Zeigen wählt ein Fenster aus", fr: "Alt+Tab : survolez pour sélectionner une fenêtre", tr: "Alt+Tab: üzerine gelince pencereyi seç", tw: "Alt+Tab：滑鼠懸停即選取視窗", ko: "Alt+Tab에서 마우스를 올려 창 선택"), crate::opt(Opt::NoAltHover) == 0, || flip(Opt::NoAltHover)),
@@ -388,6 +427,7 @@ unsafe fn rows(s: usize) -> Vec<Row> {
         ],
         5 => {
             let shapes = [(0u32, t!("Остров (парит)", "Island (floating)", ja: "アイランド (浮遊)", pt: "Ilha (flutuante)", zh: "岛（悬浮）").to_string()), (1, t!("Вырез (у края)", "Notch (on the edge)", ja: "ノッチ (端に接する)", pt: "Entalhe (na borda)", zh: "刘海（贴边）").to_string())];
+            let rests = [(0u32, t!("Тонкая черта", "A tiny line").to_string()), (1, t!("Ничего", "Nothing").to_string()), (2, t!("Часы", "The clock").to_string())];
             vec![
                 head(t!("Остров", "Island", ja: "アイランド", pt: "Ilha", zh: "岛")),
                 toggle(t!("Показывать вверху экрана", "Show at the top of the screen", ja: "画面上部に表示", pt: "Mostrar no topo da tela", zh: "在屏幕顶部显示"), crate::opt(Opt::Island) != 0, || {
@@ -398,8 +438,8 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                     crate::set_opt(Opt::IslandNotch, v);
                     island::update();
                 }),
-                toggle(t!("Сворачивать в тонкую линию, когда ничего не происходит", "Fold into a thin line when nothing is going on", ja: "何もないときは細い線にたたむ", pt: "Recolher numa linha fina quando nada acontece", zh: "空闲时收起成细线"), crate::opt(Opt::IslandSlim) != 0, || {
-                    flip(Opt::IslandSlim);
+                choice(t!("В покое", "At rest"), &rests, crate::opt(Opt::IslandRest), |v| {
+                    crate::set_opt(Opt::IslandRest, v);
                     island::update();
                 }),
                 {
@@ -415,7 +455,11 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                         island::update();
                     })
                 },
-                Row::new(t!("Наведите, чтобы раскрыть; клик закрепляет, правый клик сворачивает", "Hover to open it; a click keeps it open, a right click folds it", ja: "ポインターで展開、クリックで固定、右クリックでたたむ", pt: "Passe o mouse para abrir; um clique fixa, o botão direito recolhe", zh: "悬停展开；单击保持展开，右键收起"), Kind::Head, |_| {}),
+                toggle(t!("Показывать на миг: громкость, яркость, Caps Lock, устройство звука, зарядку, новую песню", "Show for a moment: volume, brightness, Caps Lock, sound output, charger, new track"), crate::opt(Opt::IslandQuiet) == 0, || {
+                    flip(Opt::IslandQuiet);
+                    island::update();
+                }),
+                Row::new(t!("Задержите указатель у верхнего края экрана, чтобы раскрыть; клик удерживает его на десять секунд, правый клик закрывает; над полноэкранным приложением его нет", "Rest the pointer on the top edge of the screen to open it; a click keeps it open for ten seconds, a right click closes it; it stays away over a full-screen app"), Kind::Head, |_| {}),
             ]
         }
         6 => {
@@ -448,36 +492,33 @@ unsafe fn rows(s: usize) -> Vec<Row> {
 }
 
 /// One colour of the look, from the Windows colour dialog.
+unsafe fn pick_color(i: usize, now: u32) {
+    if let Some(c) = ask_color(WIN.get(), now) {
+        i18n::style::set_custom_color(i, Some(c));
+        relook(false);
+    }
+}
+
+/// The island's own background colour, from the Windows colour dialog.
 unsafe fn pick_island_color(now: u32) {
-    use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
-    static CUST: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);
-    let mut cust = CUST.lock().unwrap();
-    let mut cc: CHOOSECOLORW = zeroed();
-    cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
-    cc.hwndOwner = WIN.get();
-    cc.rgbResult = now;
-    cc.lpCustColors = cust.as_mut_ptr();
-    cc.Flags = CC_RGBINIT | CC_FULLOPEN;
-    if ChooseColorW(&mut cc) != 0 {
-        i18n::style::set_island_color(Some(cc.rgbResult));
+    if let Some(c) = ask_color(WIN.get(), now) {
+        i18n::style::set_island_color(Some(c));
         island::update();
     }
 }
 
-unsafe fn pick_color(i: usize, now: u32) {
+/// The Windows colour dialog, starting at `now`; None when cancelled.
+pub(crate) unsafe fn ask_color(owner: HWND, now: u32) -> Option<u32> {
     use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
     static CUST: std::sync::Mutex<[u32; 16]> = std::sync::Mutex::new([0xFFFFFF; 16]);
     let mut cust = CUST.lock().unwrap();
     let mut cc: CHOOSECOLORW = zeroed();
     cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
-    cc.hwndOwner = WIN.get();
+    cc.hwndOwner = owner;
     cc.rgbResult = now;
     cc.lpCustColors = cust.as_mut_ptr();
     cc.Flags = CC_RGBINIT | CC_FULLOPEN;
-    if ChooseColorW(&mut cc) != 0 {
-        i18n::style::set_custom_color(i, Some(cc.rgbResult));
-        relook(false);
-    }
+    (ChooseColorW(&mut cc) != 0).then_some(cc.rgbResult)
 }
 
 /// The next row the keyboard can stand on after `from`, downwards or upwards; stays put at the ends.
@@ -509,7 +550,6 @@ fn keep_visible(now: i32, i: usize, h: i32) -> i32 {
     now.min(t).max(b - h)
 }
 
-/// Opens the window, or brings the open one to the front.
 pub(crate) unsafe fn bar_settings() {
     let w = WIN.get();
     if !w.is_null() && IsWindow(w) != 0 {
@@ -529,7 +569,7 @@ pub(crate) unsafe fn bar_settings() {
     GetMonitorInfoW(MonitorFromWindow(BAR.load(Relaxed) as HWND, MONITOR_DEFAULTTOPRIMARY), &mut mi);
     let a = mi.rcWork;
     let (ww, wh) = (sc(840).min(a.right - a.left), sc(600).min(a.bottom - a.top));
-    (SEC.set(0), FOCUS.set(None), IN_SIDE.set(true), SCROLL.set(0), ARMED.set(false), HOVER.set(None));
+    SEC.set(0); FOCUS.set(None); IN_SIDE.set(true); SCROLL.set(0); ARMED.set(false); HOVER.set(None);
     let h = CreateWindowExW(0, class.as_ptr(), wide(title()).as_ptr(), WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX, a.left + (a.right - a.left - ww) / 2, a.top + (a.bottom - a.top - wh) / 2, ww, wh, null_mut(), null_mut(), hi, null());
     if h.is_null() {
         return;
@@ -560,7 +600,7 @@ unsafe fn content_h(h: HWND) -> i32 {
 
 unsafe fn goto(h: HWND, s: usize) {
     if s != SEC.get() {
-        (SEC.set(s), FOCUS.set(None), SCROLL.set(0), ARMED.set(false));
+        SEC.set(s); FOCUS.set(None); SCROLL.set(0); ARMED.set(false);
     }
     InvalidateRect(h, null(), 0);
 }
@@ -855,11 +895,11 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
                     goto(h, s);
                 }
                 Some(Hit::Row(i)) => {
-                    (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    IN_SIDE.set(false); FOCUS.set(Some(i));
                     activate(h, i, None);
                 }
                 Some(Hit::Chip(i, k)) => {
-                    (IN_SIDE.set(false), FOCUS.set(Some(i)));
+                    IN_SIDE.set(false); FOCUS.set(Some(i));
                     activate(h, i, Some(k));
                 }
                 None => {}
@@ -932,5 +972,10 @@ mod tests {
         for s in 0..sections().len() {
             assert!(unsafe { rows(s) }.iter().any(Row::live), "section {s} has nothing to change");
         }
+    }
+
+    #[test]
+    fn oxid_uses_its_official_name_in_the_theme_picker() {
+        assert_eq!(style_name(i18n::style::Style::Mac), "Oxid");
     }
 }

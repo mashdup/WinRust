@@ -25,6 +25,8 @@ mod store_win;
 mod script_host;
 #[path = "../mods_rt.rs"]
 mod mods_rt;
+#[path = "../recent.rs"]
+mod recent;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -57,6 +59,7 @@ use windows_sys::Win32::{
 
 type Rgb = (u8, u8, u8);
 // Colours of the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
+use winrust_common::content;
 use winrust_common::style::{pal, style, ui_face};
 fn cr(c: u32) -> Rgb {
     (c as u8, (c >> 8) as u8, (c >> 16) as u8)
@@ -119,6 +122,7 @@ struct St {
     fonts: [isize; 5],
     text: Vec<u16>,
     results: Vec<String>,
+    recent: bool, // `results` is the search history (empty query), not an answer to a query
     top: usize, // first visible result
     sel: usize,
     sel_f: f32, // animated selection row, relative to `top`
@@ -143,6 +147,7 @@ struct St {
     run_src: Vec<run::Src>, // where each row of `results` comes from, in Run mode
     programs: Vec<String>,  // what Run can start by name (PATH, App Paths): read when Run mode opens
     mods: Vec<winrust_common::mods::Mod>, // the user's mods, re-read on every open
+    pins: Vec<String>,      // results pinned to the top of search (right-click menu), re-read on every open
     mod_keys: Vec<String>,  // command of each registered mod hotkey (hotkey id = MOD_KEY0 + index)
     scripts: Vec<(std::path::PathBuf, std::time::SystemTime, Option<std::sync::Arc<script::Script>>)>, // loaded script mods (None: failed)
     ime: Option<(i32, i32, i32)>, // (caret x, composition y, candidate y) for the TSF fallback, see `place_ime`
@@ -212,7 +217,7 @@ fn run_labels(line: &str, src: Option<run::Src>) -> (String, String) {
 
 fn target_height(s: &St) -> f32 {
     let p = |v: i32| v as f32 * s.scale;
-    let rows = s.results.len().min(MAX_ROWS).max(1) as i32;
+    let rows = s.results.len().clamp(1, MAX_ROWS) as i32;
     let base = if s.text.is_empty() && s.results.is_empty() { p(INPUT_H) } else { p(INPUT_H + PAD + rows * ROW_H + if s.results.is_empty() { PAD } else { FOOT_H }) };
     if s.purge.is_some() {
         p(INPUT_H + PAD + PANEL_H)
@@ -243,12 +248,15 @@ unsafe fn show(h: HWND, run: bool) {
         let w = st(|s| (W as f32 * s.scale) as i32);
         (mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2, mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top) / 5)
     };
+    let pins = winrust_common::search::pins();
     st(|s| {
         s.text.clear();
+        s.pins = pins;
         s.all = false;
         s.run = run;
-        // Run mode opens on the recent history; search starts empty
-        (s.results, s.run_src) = if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (vec![], vec![]) };
+        // Run mode opens on the recent history; search opens on the recently opened files
+        (s.results, s.run_src) = if run { run::suggest("", &run::history(), &[]).into_iter().unzip() } else { (recent::paths(), vec![]) };
+        s.recent = !run && !s.results.is_empty();
         (s.rename, s.menu) = (None, None);
         if matches!(s.purge, Some(Purge::Confirm { .. })) {
             s.purge = None;
@@ -267,6 +275,8 @@ unsafe fn show(h: HWND, run: bool) {
 }
 
 unsafe fn hide(h: HWND) {
+    QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); // stops a content search nobody waits for
+    content::release(); // the cache is hundreds of MB: not kept while the card is hidden
     st(|s| s.ta = 0.0);
     start_anim(h);
 }
@@ -323,15 +333,23 @@ unsafe fn refresh(h: HWND) {
     let q = st(|s| String::from_utf16_lossy(&s.text));
     let seq = QUERY_SEQ.fetch_add(1, SeqCst) + 1;
     if q.trim().is_empty() {
-        return apply_results(h, vec![]);
+        return apply_recent(h);
     }
     let hw = h as isize;
     let mods = st(|s| s.mods.clone());
     let scripts: Vec<_> = st(|s| s.scripts.iter().map(|x| x.2.clone()).collect());
+    if q.trim_start().starts_with(content::PREFIX) {
+        return search_text(h, seq, q);
+    }
     std::thread::spawn(move || {
-        let mut res = quick::answers(&q, &mods, winrust_common::proc::list);
+        // pinned matches lead ask()'s answer; they go above the calculator, command and mod rows too, so Enter opens them
+        let mut found = ask(&q);
+        let pins = winrust_common::search::pins();
+        let n = found.iter().take_while(|p| winrust_common::search::is_pinned(&pins, p)).count();
+        let mut res: Vec<String> = found.drain(..n).collect();
+        res.extend(quick::answers(&q, &mods, winrust_common::proc::list));
         res.extend(mods_rt::search_rows(&q, &scripts));
-        res.extend(ask(&q));
+        res.extend(found);
         if QUERY_SEQ.load(SeqCst) == seq {
             *ANSWER.lock().unwrap() = Some((seq, res));
             unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };
@@ -339,9 +357,52 @@ unsafe fn refresh(h: HWND) {
     });
 }
 
+/// `text:phrase`: reading files takes seconds, so the card says so at once and the files replace that row.
+unsafe fn search_text(h: HWND, seq: u64, q: String) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let hint = |title: &str| quick::row(title, r"text:phrase *.rs C:\folder", "\u{E721}", "");
+    let Some(query) = content::parse(&q) else {
+        return apply_results(h, vec![hint(winrust_common::t!("Введите текст для поиска в файлах", "Type the text to find inside files", ja: "ファイル内で探すテキストを入力", pt: "Digite o texto a procurar nos arquivos", zh: "输入要在文件中查找的文字", es: "Escribe el texto que buscar en los archivos", de: "Text eingeben, der in Dateien gesucht wird", fr: "Saisissez le texte à chercher dans les fichiers", tr: "Dosyaların içinde aranacak metni yazın", tw: "輸入要在檔案中尋找的文字", ko: "파일에서 찾을 텍스트를 입력하세요"))]);
+    };
+    apply_results(h, vec![hint(winrust_common::t!("Читаю файлы…", "Reading files…", ja: "ファイルを読み取り中…", pt: "Lendo arquivos…", zh: "正在读取文件…", es: "Leyendo archivos…", de: "Dateien werden gelesen…", fr: "Lecture des fichiers…", tr: "Dosyalar okunuyor…", tw: "正在讀取檔案…", ko: "파일을 읽는 중…"))]);
+    let hw = h as isize;
+    std::thread::spawn(move || {
+        let post = |res: Vec<String>| {
+            if QUERY_SEQ.load(SeqCst) == seq {
+                *ANSWER.lock().unwrap() = Some((seq, res));
+                unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };
+            }
+        };
+        // matches appear as they are found: a first search over cold files can take minutes
+        let res = match content::search(&query, || QUERY_SEQ.load(SeqCst) == seq, |sofar| post(sofar.to_vec())) {
+            Some(found) if !found.is_empty() => found,
+            Some(_) => vec![hint(winrust_common::t!("Ничего не найдено", "Nothing found", ja: "見つかりません", pt: "Nada encontrado", zh: "未找到任何内容", es: "No se encontró nada", de: "Nichts gefunden", fr: "Aucun résultat", tr: "Hiçbir şey bulunamadı", tw: "找不到任何內容", ko: "결과 없음"))],
+            None => vec![hint(winrust_common::t!("Служба поиска не отвечает", "The search service does not answer", ja: "検索サービスが応答しません", pt: "O serviço de busca não responde", zh: "搜索服务无响应", es: "El servicio de búsqueda no responde", de: "Der Suchdienst antwortet nicht", fr: "Le service de recherche ne répond pas", tr: "Arama hizmeti yanıt vermiyor", tw: "搜尋服務沒有回應", ko: "검색 서비스가 응답하지 않습니다"))],
+        };
+        post(res);
+    });
+}
+
 unsafe fn apply_results(h: HWND, res: Vec<String>) {
     st(|s| {
+        // a content search adds rows under the old ones: the selection must not jump back
+        let grown = !s.results.is_empty() && res.starts_with(&s.results);
         s.results = res;
+        s.recent = false;
+        if !grown {
+            s.menu = None;
+            (s.top, s.sel, s.sel_f) = (0, 0, 0.0);
+        }
+        s.th = target_height(s);
+    });
+    start_anim(h);
+}
+
+/// Empty query: the files opened most recently, read again so the list is current.
+unsafe fn apply_recent(h: HWND) {
+    st(|s| {
+        s.results = recent::paths();
+        s.recent = !s.results.is_empty();
         s.menu = None;
         (s.top, s.sel, s.sel_f) = (0, 0, 0.0);
         s.th = target_height(s);
@@ -359,6 +420,7 @@ unsafe fn open(h: HWND, reveal: bool) {
     if let Some((.., act)) = quick::split(&p) {
         return quick_act(h, act);
     }
+    recent::remember(&p); // history of opened files, shown while the search box is empty
     if reveal {
         winrust_common::reveal(&p);
     } else {
@@ -760,12 +822,7 @@ unsafe fn text_changed(h: HWND) {
         st(|s| s.run_src = src);
     } else if st(|s| s.text.is_empty()) {
         KillTimer(h, T_DEBOUNCE);
-        st(|s| {
-            s.results.clear();
-            (s.top, s.sel, s.sel_f) = (0, 0, 0.0);
-            s.th = target_height(s);
-        });
-        start_anim(h);
+        apply_recent(h);
     } else {
         SetTimer(h, T_DEBOUNCE, 70, None); // wait for a pause in typing before asking
     }
@@ -1068,13 +1125,14 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 // ---------------------------------------------------------------- right-click actions
 
-// item 3 is "Add to Start" / "Remove from Start" (the label is picked when drawing)
-fn menu_labels() -> [&'static str; 7] {
+// item 3 is "Add to Start" / "Remove from Start", item 4 "Pin to top of search" / "Unpin from search" (labels picked when drawing)
+fn menu_labels() -> [&'static str; 8] {
     [
         winrust_common::t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기"),
         winrust_common::t!("Запуск от имени администратора", "Run as administrator", ja: "管理者として実行", pt: "Executar como administrador", zh: "以管理员身份运行", es: "Ejecutar como administrador", de: "Als Administrator ausführen", fr: "Exécuter en tant qu’administrateur", tr: "Yönetici olarak çalıştır", tw: "以系統管理員身分執行", ko: "관리자 권한으로 실행"),
         winrust_common::t!("Показать в папке", "Show in folder", ja: "フォルダーで表示", pt: "Mostrar na pasta", zh: "在文件夹中显示", es: "Mostrar en la carpeta", de: "Im Ordner anzeigen", fr: "Afficher dans le dossier", tr: "Klasörde göster", tw: "在資料夾中顯示", ko: "폴더에서 보기"),
         winrust_common::t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单", es: "Agregar a Inicio", de: "Zu Start hinzufügen", fr: "Ajouter à Démarrer", tr: "Başlat'a ekle", tw: "新增至開始功能表", ko: "시작 메뉴에 추가"),
+        winrust_common::t!("Закрепить вверху поиска", "Pin to top of search", ja: "検索の先頭にピン留め", pt: "Fixar no topo da busca", zh: "在搜索中置顶", es: "Fijar al principio de la búsqueda", de: "In der Suche oben anheften", fr: "Épingler en haut de la recherche", tr: "Aramada en üste sabitle", tw: "在搜尋中置頂", ko: "검색 결과 맨 위에 고정"),
         winrust_common::t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名", es: "Cambiar nombre", de: "Umbenennen", fr: "Renommer", tr: "Yeniden adlandır", tw: "重新命名", ko: "이름 바꾸기"),
         winrust_common::t!("В корзину", "Move to Recycle Bin", ja: "ごみ箱に移動", pt: "Mover para a Lixeira", zh: "移动到回收站", es: "Mover a la Papelera de reciclaje", de: "In den Papierkorb verschieben", fr: "Déplacer vers la Corbeille", tr: "Geri Dönüşüm Kutusu'na taşı", tw: "移至資源回收筒", ko: "휴지통으로 이동"),
         winrust_common::t!("Удалить навсегда и очистить реестр", "Delete forever + clean registry", ja: "完全に削除してレジストリを整理", pt: "Excluir para sempre e limpar o registro", zh: "永久删除并清理注册表", es: "Eliminar para siempre + limpiar el registro", de: "Endgültig löschen + Registrierung bereinigen", fr: "Supprimer définitivement et nettoyer le registre", tr: "Kalıcı sil + kayıt defterini temizle", tw: "永久刪除並清理登錄檔", ko: "영구 삭제 및 레지스트리 정리"),
@@ -1082,7 +1140,7 @@ fn menu_labels() -> [&'static str; 7] {
 }
 
 fn menu_len() -> usize {
-    7
+    8
 }
 
 /// topbar's Start list: one path per line (the same file topbar reads when its Start panel opens).
@@ -1190,12 +1248,25 @@ unsafe fn run_menu(h: HWND, i: usize) {
         0 => open(h, false),
         1 => {
             hide(h);
+            if quick::split(&p).is_none() {
+                recent::remember(&p);
+            }
             ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide(&p).as_ptr(), null(), null(), SW_SHOWNORMAL);
         }
         2 => open(h, true),
         3 => start_toggle(&p),
-        4 => begin_rename(h, &p),
-        _ => remove(h, &p, i == 6),
+        4 => match winrust_common::search::toggle_pin(&p) {
+            Ok(_) => {
+                let pins = winrust_common::search::pins();
+                st(|s| s.pins = pins);
+                refresh(h); // re-rank now: the pinned row moves to the top (an unpinned one back to its place)
+            }
+            Err(e) => {
+                ask_box(h, &winrust_common::tf!("Не удалось сохранить закрепление:\n{}", "Cannot save the pin:\n{}", ja: "ピン留めを保存できません:\n{}", pt: "Não foi possível salvar o item fixado:\n{}", zh: "无法保存固定项：\n{}", es: "No se puede guardar el anclaje:\n{}", de: "Anheften kann nicht gespeichert werden:\n{}", fr: "Impossible d’enregistrer l’épingle :\n{}", tr: "Sabitleme kaydedilemedi:\n{}", tw: "無法儲存釘選項目：\n{}", e), MB_OK | MB_ICONERROR);
+            }
+        },
+        5 => begin_rename(h, &p),
+        _ => remove(h, &p, i == 7),
     }
 }
 
@@ -1243,6 +1314,7 @@ unsafe fn finish_rename(h: HWND) {
             ask_box(h, &format!("Cannot rename:\n{e}"), MB_OK | MB_ICONERROR);
             return;
         }
+        recent::rename(&old, &dst);
     }
     end_rename(h, Some(dst));
 }
@@ -1256,7 +1328,7 @@ fn recycle(p: &str) -> Result<(), String> {
     op.fFlags = (FOF_ALLOWUNDO | FOF_SILENT | FOF_NOERRORUI) as u16;
     let rc = unsafe { SHFileOperationW(&mut op) };
     let aborted = op.fAnyOperationsAborted;
-    if rc != 0 || aborted != 0 { Err(format!("Recycle Bin refused it (code {rc})")) } else { Ok(()) }
+    if rc != 0 || aborted != 0 { Err(winrust_common::tf!("Корзина не приняла файл (код {})", "Recycle Bin refused it (code {})", ja: "ごみ箱が受け付けませんでした (コード {})", pt: "A Lixeira recusou (código {})", zh: "回收站拒绝了该项目（代码 {}）", es: "La Papelera lo rechazó (código {})", de: "Der Papierkorb hat es abgelehnt (Code {})", fr: "La Corbeille l’a refusé (code {})", tr: "Geri Dönüşüm Kutusu reddetti (kod {})", tw: "資源回收筒拒絕了（代碼 {}）", rc)) } else { Ok(()) }
 }
 
 fn note(text: &str, flags: u32) {
@@ -1273,6 +1345,7 @@ unsafe fn remove(h: HWND, p: &str, purge: bool) {
         return begin_purge(h, p);
     }
     hide(h);
+    recent::forget(p);
     let p = p.to_string();
     std::thread::spawn(move || {
         if let Err(e) = recycle(&p) {
@@ -1334,6 +1407,7 @@ fn wipe(p: &std::path::Path, failed: &mut Vec<String>) {
     }
     if !link && m.permissions().readonly() {
         let mut perm = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)] // Windows only: no Unix mode bits to widen
         perm.set_readonly(false);
         let _ = fs::set_permissions(p, perm);
     }
@@ -1343,6 +1417,7 @@ fn wipe(p: &std::path::Path, failed: &mut Vec<String>) {
 }
 
 fn size_text(b: u64) -> String {
+    #[allow(clippy::match_overlapping_arm)] // first match wins
     let (v, u) = match b {
         0..1024 => return format!("{b} B"),
         ..1_048_576 => (b as f64 / 1024.0, "KB"),
@@ -1589,8 +1664,10 @@ struct View {
     renaming: bool,
     menu: Option<(i32, i32, usize)>, // left, top, hot item
     menu_pinned: bool, // the menu's file is already in Start: item 3 reads "Remove from Start"
+    menu_search_pinned: bool, // the menu's file is pinned in search: item 4 reads "Unpin from search"
     purge: Option<PView>,
     run: bool,
+    recent: bool, // rows are the search history (empty query)
 }
 
 /// What the purge panel shows, snapshotted for one paint.
@@ -1866,7 +1943,10 @@ unsafe fn paint(h: HWND) {
         fonts: s.fonts,
         text: s.text.clone(),
         rows: s.results.iter().enumerate().skip(s.top).take(MAX_ROWS).map(|(i, p)| {
-            let (a, b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
+            let (a, mut b) = if s.run { run_labels(p, s.run_src.get(i).copied()) } else { labels(p) };
+            if !s.run && winrust_common::search::is_pinned(&s.pins, p) {
+                b = format!("{}  \u{00B7}  {b}", winrust_common::t!("Закреплено", "Pinned", ja: "ピン留め済み", pt: "Fixado", zh: "已置顶", es: "Fijado", de: "Angeheftet", fr: "Épinglé", tr: "Sabitlendi", tw: "已置頂", ko: "고정됨"));
+            }
             (a, b, s.icons.get(p).copied().unwrap_or(0), quick::split(p).map_or(String::new(), |q| q.2.to_string()))
         }).collect(),
         total: s.results.len(),
@@ -1879,8 +1959,10 @@ unsafe fn paint(h: HWND) {
             (l, t, m.hot)
         }),
         menu_pinned: s.menu.as_ref().is_some_and(|m| start_pinned(&m.path)),
+        menu_search_pinned: s.menu.as_ref().is_some_and(|m| winrust_common::search::is_pinned(&s.pins, &m.path)),
         purge: purge_view(s),
         run: s.run,
+        recent: s.recent,
     });
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(h, &mut ps);
@@ -2005,7 +2087,7 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         text(dc, v.fonts[F_PATH], c_dim(), RECT { left, top: y0 + p(29), right, bottom: y0 + p(47) }, sub, DT_SINGLELINE | DT_END_ELLIPSIS);
     }
     let foot_y = rows_top + (nrows as f32 * row_h) as i32;
-    let more = if v.total > nrows { format!("   \u{2022}   {}", results_text(v.total)) } else { String::new() };
+    let more = if v.total > nrows { format!("   \u{2022}   {}", if v.recent { items_text(v.total) } else { results_text(v.total) }) } else { String::new() };
     text(
         dc,
         v.fonts[F_HINT],
@@ -2016,7 +2098,12 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         } else if v.renaming {
             winrust_common::t!("Новое имя     ↵ переименовать     Esc отмена", "Type the new name     \u{21B5} rename     Esc cancel", ja: "新しい名前     ↵ 名前の変更     Esc キャンセル", pt: "Novo nome     ↵ renomear     Esc cancelar", zh: "新名称     ↵ 重命名     Esc 取消", es: "Escribe el nombre nuevo     \u{21B5} cambiar nombre     Esc cancelar", de: "Neuen Namen eingeben     ↵ umbenennen     Esc abbrechen", fr: "Saisissez le nouveau nom     ↵ renommer     Esc annuler", tr: "Yeni adı yaz     ↵ yeniden adlandır     Esc iptal", tw: "輸入新名稱     ↵ 重新命名     Esc 取消").to_string()
         } else {
-            winrust_common::tf!("\u{2191}\u{2193} выбор     \u{21B5} открыть     Ctrl+\u{21B5} папка     ПКМ меню     Esc закрыть{}", "\u{2191}\u{2193} select     \u{21B5} open     Ctrl+\u{21B5} folder     Right-click menu     Esc close{}", ja: "\u{2191}\u{2193} 選択     \u{21B5} 開く     Ctrl+\u{21B5} フォルダー     右クリック メニュー     Esc 閉じる{}", pt: "\u{2191}\u{2193} selecionar     \u{21B5} abrir     Ctrl+\u{21B5} pasta     Menu do botão direito     Esc fechar{}", zh: "\u{2191}\u{2193} 选择     \u{21B5} 打开     Ctrl+\u{21B5} 文件夹     右键菜单     Esc 关闭{}", es: "\u{2191}\u{2193} seleccionar     \u{21B5} abrir     Ctrl+\u{21B5} carpeta     Clic derecho: menú     Esc cerrar{}", de: "↑↓ auswählen     ↵ öffnen     Strg+↵ Ordner     Rechtsklick Menü     Esc schließen{}", fr: "↑↓ sélectionner     ↵ ouvrir     Ctrl+↵ dossier     menu clic droit     Esc fermer{}", tr: "↑↓ seç     ↵ aç     Ctrl+↵ klasör     Sağ tık menüsü     Esc kapat{}", tw: "\u{2191}\u{2193} 選擇     \u{21B5} 開啟     Ctrl+\u{21B5} 資料夾     右鍵選單     Esc 關閉{}", more)
+            let hint: String = winrust_common::tf!("\u{2191}\u{2193} выбор     \u{21B5} открыть     Ctrl+\u{21B5} папка     ПКМ меню     Esc закрыть{}", "\u{2191}\u{2193} select     \u{21B5} open     Ctrl+\u{21B5} folder     Right-click menu     Esc close{}", ja: "\u{2191}\u{2193} 選択     \u{21B5} 開く     Ctrl+\u{21B5} フォルダー     右クリック メニュー     Esc 閉じる{}", pt: "\u{2191}\u{2193} selecionar     \u{21B5} abrir     Ctrl+\u{21B5} pasta     Menu do botão direito     Esc fechar{}", zh: "\u{2191}\u{2193} 选择     \u{21B5} 打开     Ctrl+\u{21B5} 文件夹     右键菜单     Esc 关闭{}", es: "\u{2191}\u{2193} seleccionar     \u{21B5} abrir     Ctrl+\u{21B5} carpeta     Clic derecho: menú     Esc cerrar{}", de: "↑↓ auswählen     ↵ öffnen     Strg+↵ Ordner     Rechtsklick Menü     Esc schließen{}", fr: "↑↓ sélectionner     ↵ ouvrir     Ctrl+↵ dossier     menu clic droit     Esc fermer{}", tr: "↑↓ seç     ↵ aç     Ctrl+↵ klasör     Sağ tık menüsü     Esc kapat{}", tw: "\u{2191}\u{2193} 選擇     \u{21B5} 開啟     Ctrl+\u{21B5} 資料夾     右鍵選單     Esc 關閉{}", more);
+            if v.recent {
+                format!("{}   \u{00B7}   {hint}", winrust_common::t!("Недавние", "Recent", ja: "最近", pt: "Recentes", zh: "最近打开", es: "Recientes", de: "Zuletzt geöffnet", fr: "Récents", tr: "Son kullanılanlar", tw: "最近開啟", ko: "최근 항목"))
+            } else {
+                hint
+            }
         },
         DT_SINGLELINE | DT_VCENTER,
     );
@@ -2032,7 +2119,13 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
         round_rect(g, (l + pad) as f32, (t + pad + hot as i32 * ih) as f32, (mw - 2 * pad) as f32, ih as f32, 7.0 * s, c_menu_hot());
         GdipDeleteGraphics(g);
         for (i, label) in menu_labels().iter().enumerate() {
-            let label = if i == 3 && v.menu_pinned { winrust_common::t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除") } else { label };
+            let label = if i == 3 && v.menu_pinned {
+                winrust_common::t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除")
+            } else if i == 4 && v.menu_search_pinned {
+                winrust_common::t!("Открепить в поиске", "Unpin from search", ja: "検索のピン留めを外す", pt: "Desafixar da busca", zh: "取消搜索置顶", es: "Dejar de fijar en la búsqueda", de: "In der Suche lösen", fr: "Désépingler de la recherche", tr: "Aramadaki sabitlemeyi kaldır", tw: "取消搜尋置頂", ko: "검색 고정 해제")
+            } else {
+                label
+            };
             let y0 = t + pad + i as i32 * ih;
             let c = if i == menu_len() - 1 { DANGER } else { c_text() };
             text(dc, v.fonts[F_PATH], c, RECT { left: l + pad + p(12), top: y0, right: l + mw - pad, bottom: y0 + ih }, label, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
@@ -2073,6 +2166,9 @@ fn search_host_guard() {
 }
 
 fn main() {
+    if winrust_common::extract::serve_filter() {
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--check") {
         std::process::exit(mods_rt::check_cli(&std::env::args().nth(2).unwrap_or_default()));
     }
@@ -2119,7 +2215,11 @@ fn main() {
         st(|s| s.scale = scale);
         apply_style(main);
 
-        if RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
+        // %APPDATA%\launcher-hotkey.txt: a combo ("Ctrl+Alt+Space") or "off"; missing or unreadable = Alt+Space (#500)
+        let want = std::fs::read_to_string(std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("launcher-hotkey.txt")).unwrap_or_default();
+        let off = want.trim().eq_ignore_ascii_case("off");
+        let (hk_mods, hk_vk) = winrust_common::mods::combo(want.trim()).unwrap_or((MOD_ALT, VK_SPACE as u32));
+        if !off && RegisterHotKey(main, 1, hk_mods | MOD_NOREPEAT, hk_vk) == 0 {
             MessageBoxW(null_mut(), wide(winrust_common::t!("Alt+Space занят (запускатель уже работает?)", "Alt+Space is taken (is the launcher already running?)", ja: "Alt+Space は使用中です（ランチャーが既に実行中では？）", pt: "Alt+Space está em uso (o iniciador já está em execução?)", zh: "Alt+Space 已被占用（启动器是否已在运行？）", es: "Alt+Espacio ya está en uso (¿el buscador ya está abierto?)", de: "Alt+Space ist belegt (läuft der Launcher bereits?)", fr: "Alt+Espace est déjà utilisé (le lanceur est-il déjà en cours d’exécution ?)", tr: "Alt+Space kullanımda (başlatıcı zaten açık olabilir mi?)", tw: "Alt+Space 已被佔用（啟動器是否已在執行中？）")).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);
             return;
         }
@@ -2129,7 +2229,7 @@ fn main() {
         // Only when the installer's block is present (an uninstalled / unblocked setup must get its search back).
         let blocked = winrust_common::reg::exists(r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\SearchHost.exe", Some("Debugger"));
         if blocked {
-            std::thread::spawn(|| search_host_guard());
+            std::thread::spawn(search_host_guard);
         }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

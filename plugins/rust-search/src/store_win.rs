@@ -176,7 +176,7 @@ fn tools_of(k: usize) -> Option<script::Ctx> {
 fn hit_at(x: i32, y: i32) -> Option<Hit> {
     let s = ss(|s| s.scale);
     let (x, y) = ((x as f32 / s) as i32, (y as f32 / s) as i32);
-    let in_grid = y >= GRID_TOP && y < SH - FOOT_H;
+    let in_grid = (GRID_TOP..SH - FOOT_H).contains(&y);
     hits().into_iter().rev().find(|((l, t, r, b), h)| x >= *l && x < *r && y >= *t && y < *b && (in_grid || !matches!(h, Hit::Card(_) | Hit::Button(_)))).map(|(_, h)| h)
 }
 

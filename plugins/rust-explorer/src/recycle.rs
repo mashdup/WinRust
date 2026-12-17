@@ -42,7 +42,7 @@ pub fn parse_info(b: &[u8]) -> Option<(u64, u64, String)> {
         _ => return None,
     };
     let raw = b.get(start..start.checked_add(n.checked_mul(2)?)?)?;
-    let chars: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+    let chars: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
     (!chars.is_empty()).then(|| (size, time, String::from_utf16_lossy(&chars)))
 }
 
@@ -137,14 +137,15 @@ fn remove_all(p: &Path) -> io::Result<()> {
     let m = fs::symlink_metadata(p)?;
     if m.permissions().readonly() {
         let mut pm = m.permissions();
+        #[allow(clippy::permissions_set_readonly_false)] // Windows only: no Unix mode bits to widen
         pm.set_readonly(false);
         let _ = fs::set_permissions(p, pm);
     }
     if m.is_dir() && !m.file_type().is_symlink() {
         for e in fs::read_dir(p)? { remove_all(&e?.path())?; }
         fs::remove_dir(p)
-    } else if m.is_dir() {
-        fs::remove_dir(p)
+    } else if std::os::windows::fs::FileTypeExt::is_symlink_dir(&m.file_type()) {
+        fs::remove_dir(p) // a junction or folder link: only the link goes (is_dir() is false for it)
     } else {
         fs::remove_file(p)
     }
@@ -379,7 +380,8 @@ pub fn run() {
         let inst = GetModuleHandleW(ptr::null());
         let cls = w("RxBin");
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: CreateSolidBrush(ui::pal().bg), ..std::mem::zeroed() });
-        let h = CreateWindowExW(0, cls.as_ptr(), w(title()).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1040), ui::sc(640), ptr::null_mut(), ptr::null_mut(), inst, ptr::null());
+        let p = winrust_common::place::centered(ui::sc(1040), ui::sc(640));
+        let h = CreateWindowExW(0, cls.as_ptr(), w(title()).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, ptr::null_mut(), ptr::null_mut(), inst, ptr::null());
         ui::dark_title(h);
         ShowWindow(h, SW_SHOWNORMAL);
         let mut msg: MSG = std::mem::zeroed();
@@ -392,7 +394,7 @@ pub fn run() {
 
 unsafe fn create(h: HWND) {
     let inst = GetModuleHandleW(ptr::null());
-    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT as u32 | LVS_SHOWSELALWAYS as u32 | LVS_SHAREIMAGELISTS as u32 | LVS_OWNERDATA as u32;
+    let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | LVS_OWNERDATA;
     let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), style, 0, 0, 0, 0, h, ptr::null_mut(), inst, ptr::null());
     put(list, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER) as isize);
     let mut fi: SHFILEINFOW = std::mem::zeroed();
@@ -654,6 +656,21 @@ mod tests {
         b.extend((p.len() as u32).to_le_bytes());
         b.extend(p.iter().flat_map(|c| c.to_le_bytes()));
         b
+    }
+
+    #[test]
+    fn a_folder_with_a_junction_is_deleted_and_the_target_stays() {
+        let d = std::env::temp_dir().join(format!("rx-bin-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("item")).unwrap();
+        std::fs::create_dir_all(d.join("target")).unwrap();
+        std::fs::write(d.join("target/keep.txt"), "x").unwrap();
+        let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.join("item").join("link")).arg(d.join("target")).output().unwrap().status.success();
+        assert!(ok, "mklink /J");
+        super::remove_all(&d.join("item")).unwrap();
+        assert!(!d.join("item").exists());
+        assert!(d.join("target/keep.txt").is_file(), "the junction's target is not the bin's to delete");
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

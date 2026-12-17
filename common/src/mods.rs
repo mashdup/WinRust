@@ -197,7 +197,7 @@ mod tests {
         listed.sort();
         assert_eq!(files, listed, "mods/index.txt must list exactly the mod files");
         for f in files.iter().filter(|f| f.ends_with(".txt")) {
-            assert!(!parse(&std::fs::read_to_string(d.join(&f)).unwrap()).is_empty(), "{f} has no hotkey / command / startup line");
+            assert!(!parse(&std::fs::read_to_string(d.join(f)).unwrap()).is_empty(), "{f} has no hotkey / command / startup line");
         }
     }
 

@@ -128,6 +128,26 @@ pub fn priority_name(pid: u32) -> String {
     PRIORITIES.iter().find(|p| p.1 == c).map_or("—".into(), |p| p.0.into())
 }
 
+/// Return true only when a running process's priority was successfully changed.
+/// Verify the image name and query/set through one handle: a process can exit
+/// and its PID can be reused between collecting the process list and this call.
+pub fn ensure_priority(pid: u32, expected_name: &str, class: u32) -> bool {
+    with_proc(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION, |h| unsafe {
+        let mut path = vec![0u16; 32768];
+        let mut len = path.len() as u32;
+        if winapi::um::winbase::QueryFullProcessImageNameW(h, 0, path.as_mut_ptr(), &mut len) == 0 {
+            return false;
+        }
+        let path = String::from_utf16_lossy(&path[..len as usize]);
+        let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
+        if name.to_lowercase() != expected_name.to_lowercase() {
+            return false;
+        }
+        let current = GetPriorityClass(h);
+        current != 0 && current != class && SetPriorityClass(h, class) != 0
+    }).unwrap_or(false)
+}
+
 /// `half = true` — только первая половина логических ядер, иначе все.
 pub fn set_affinity(pid: u32, half: bool) -> bool {
     with_proc(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, |h| unsafe {
@@ -271,9 +291,15 @@ unsafe extern "system" {
 
 
 /// Тёмная/светлая рамка и заголовок окна.
-pub fn set_dark_titlebar(h: winapi::shared::windef::HWND, dark: bool) {
-    let v = dark as i32;
-    unsafe { DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &v as *const i32 as *const _, 4) };
+pub fn set_titlebar(h: winapi::shared::windef::HWND, th: crate::ui::Theme) {
+    // Windows 10 keeps the dark/light fallback when the Windows 11 colour attributes are unsupported.
+    for (attr, value) in [
+        (20, th.dark as u32), // DWMWA_USE_IMMERSIVE_DARK_MODE
+        (35, th.bg.c()),      // DWMWA_CAPTION_COLOR
+        (36, th.text.c()),    // DWMWA_TEXT_COLOR
+    ] {
+        unsafe { DwmSetWindowAttribute(h, attr, std::ptr::from_ref(&value).cast(), 4) };
+    }
 }
 
 /// Заголовки видимых окон верхнего уровня по PID (без окон-владельцев и без пустых заголовков).

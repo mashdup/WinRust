@@ -167,8 +167,7 @@ unsafe fn desktop_icon_font() -> (String, i32) {
 
 unsafe fn label_font_px() -> f32 {
     let (_, base_h) = desktop_icon_font();
-    let gentle = 1.0 + (crate::desktop_scale() as f32 - 100.0) * 0.004;
-    (base_h as f32 * gentle * 0.88).clamp(10.5, 22.0)
+    crate::desk_metrics::label_font_px(base_h, crate::desktop_scale())
 }
 
 unsafe fn open_gp_font(font_px: f32) -> Option<(*mut GpFontFamily, *mut GpFont)> {
@@ -342,8 +341,8 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
         let crate::State { dir, rows, .. } = &mut *st;
         rows.iter_mut().map(|r| { if r.icon < 0 && !r.hdr { r.icon = crate::icon_of(&dir.join(&r.name), r.dir); } (shown_name(&r.name, true), r.icon) }).collect()
     });
-    let (scale, font_px) = (crate::desktop_scale() as i32, label_font_px());
-    let icon_px = ui::sc((32 * scale + 50) / 100).max(1);
+    let font_px = label_font_px();
+    let icon_px = ui::sc(crate::desk_metrics::desktop_metrics(crate::desktop_scale()).0).max(1);
     let sp = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
     let (cell_w, cell_h) = (((sp & 0xFFFF) as i32).max(icon_px + ui::sc(28)), ((sp >> 16) as i32).max(icon_px + ui::sc(36)));
     let count = (put(list, LVM_GETITEMCOUNT, 0, 0).max(0) as usize).min(rows_snap.len());

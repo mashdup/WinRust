@@ -164,7 +164,7 @@ fn mirrored(c: char) -> char { match c { '(' => ')', ')' => '(', '[' => ']', ']'
 
 /// UAX #9 on one line of words (a picture or control is one neutral object). Words are reordered visually (rule L2 on word levels),
 /// words at an odd level get mirrored brackets (shaped scripts are mirrored by the shaper already); returns true for an RTL paragraph.
-fn bidi_reorder(line: &mut Vec<Placed>) -> bool {
+fn bidi_reorder(line: &mut [Placed]) -> bool {
     use unicode_bidi::{BidiInfo, Level};
     let (mut text, mut spans) = (String::new(), Vec::with_capacity(line.len()));
     for (i, p) in line.iter().enumerate() {
@@ -1063,7 +1063,7 @@ mod tests {
         assert!((m.w - 212.0).abs() < 1.5 && m.h > 20.0 && m.scroll.is_nan(), "{} x {}", m.w, m.h);
         let Some((p, r, _)) = lay("<div style='width:200px;padding:6px;background:#abcdef'>text</div>", 600.0) else { return };
         assert!(r.iter().all(|q| q.a != 0) && !p.is_empty(), "a box that has a background needs no marker");
-        assert_eq!(crate::browse::hit_node(&[], &r, 20.0, 25.0) != 0, true, "hit-testing finds the box in its empty padding");
+        assert!(crate::browse::hit_node(&[], &r, 20.0, 25.0) != 0, "hit-testing finds the box in its empty padding");
     }
 
     #[test]

@@ -393,8 +393,8 @@ pub fn scales() -> Option<(Vec<u32>, usize)> {
 pub fn set_scale_index(i: usize) -> bool {
     let Some(p) = selected_path() else { return false };
     let Some((min, _, max)) = dpi_steps(&p) else { return false };
-    let mut s = DpiSet { h: header(-4, size_of::<DpiSet>(), &p, false), rel: (min + i as i32).min(max) };
-    unsafe { DisplayConfigSetDeviceInfo(&mut s.h) == 0 }
+    let s = DpiSet { h: header(-4, size_of::<DpiSet>(), &p, false), rel: (min + i as i32).min(max) };
+    unsafe { DisplayConfigSetDeviceInfo(&s.h) == 0 }
 }
 
 #[repr(C)]
@@ -427,8 +427,8 @@ fn hdr_state(value: u32) -> Option<bool> {
 
 pub fn set_hdr(on: bool) -> bool {
     let Some(p) = selected_path() else { return false };
-    let mut s = ColorSet { h: header(DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, size_of::<ColorSet>(), &p, true), enable: on as u32 };
-    unsafe { DisplayConfigSetDeviceInfo(&mut s.h) == 0 }
+    let s = ColorSet { h: header(DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE, size_of::<ColorSet>(), &p, true), enable: on as u32 };
+    unsafe { DisplayConfigSetDeviceInfo(&s.h) == 0 }
 }
 
 #[cfg(test)]

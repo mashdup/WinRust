@@ -83,7 +83,7 @@ struct Val {
 impl Val {
     fn text(&self) -> Option<String> {
         matches!(self.ty, REG_SZ | REG_EXPAND_SZ | REG_MULTI_SZ).then(|| {
-            let u: Vec<u16> = self.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let u: Vec<u16> = self.data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             String::from_utf16_lossy(&u).trim_end_matches('\0').replace('\0', "\n")
         })
     }

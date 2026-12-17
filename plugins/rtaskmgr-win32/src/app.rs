@@ -1,5 +1,5 @@
 //! Окно приложения: состояние интерфейса, раскладка, события, меню и действия.
-use crate::{data::*, draw::*, model::*, startup, store, sys, ui::*};
+use crate::{data::*, draw::*, model::*, startup, store, sys, typeahead, ui::*};
 use native_windows_gui as nwg;
 use std::{
     cell::{Cell, RefCell},
@@ -123,6 +123,8 @@ pub enum Act {
     CopyCmd,
     RuleLower,
     RuleNotify,
+    RulePriority(u32),
+    RuleToggle,
     RuleDelete,
     SvcStart,
     SvcStop,
@@ -548,7 +550,7 @@ impl App {
         // тянем границу колонки: ширина = начальная + сдвиг мыши
         if let Some((i, x0, w0)) = ui.col_drag
             && let Some(lay) = ui.lay.clone() {
-                let s = self.scale as f64;
+                let s = self.scale;
                 let j = i - 1;
                 // не даём колонке уехать за правый край таблицы
                 let max_w = (((lay.body.r - lay.col_x[j]) as f64) / s - 8.0).clamp(COL_MIN, COL_MAX);
@@ -657,7 +659,7 @@ impl App {
                 {
                     let mut ui = self.ui.borrow_mut();
                     if let Some(lay) = &ui.lay {
-                        let w0 = (lay.col_x[i] - lay.col_x[i - 1]) as f64 / self.scale as f64;
+                        let w0 = (lay.col_x[i] - lay.col_x[i - 1]) as f64 / self.scale;
                         ui.col_drag = Some((i, x, w0));
                     }
                 }
@@ -775,6 +777,15 @@ impl App {
             unsafe { SetFocus(self.search.handle.hwnd().unwrap_or(hwnd)) };
             return;
         }
+        // type-ahead: a letter typed over the list narrows the search, as in the Windows Task Manager (#563)
+        if !ctrl && self.ui.borrow().page_has_search()
+            && let Some(ch) = typeahead::key_char(vk, unsafe { GetKeyState(VK_SHIFT) } < 0)
+            && let Some(text) = typeahead::typed(&self.search.text(), ch)
+        {
+            self.search.set_text(&text);
+            self.on_search_changed();
+            return;
+        }
         if !self.ui.borrow().has_table() || n == 0 {
             return;
         }
@@ -889,6 +900,8 @@ impl App {
     }
 
     pub fn on_timer(&self) {
+        // Elevated windows can miss appearance broadcasts from unelevated settings apps.
+        self.refresh_system_theme();
         let every = if self.hidden() { 4900 } else { 900 };
         if self.last_tick.get().elapsed() >= Duration::from_millis(every) {
             self.last_tick.set(Instant::now());
@@ -1021,11 +1034,26 @@ impl App {
                     MI::Item(t!("Правило: понижать приоритет при ЦП > 25% дольше 60 с", "Rule: lower priority when CPU > 25% for over 60 s", ja: "ルール: CPU が 60 秒を超えて 25% を超えたら優先度を下げる", pt: "Regra: reduzir a prioridade quando a CPU > 25% por mais de 60 s", zh: "规则：CPU 超过 25% 持续 60 秒以上时降低优先级", es: "Regla: bajar la prioridad si la CPU supera el 25% durante más de 60 s", de: "Regel: Priorität senken, wenn CPU > 25 % länger als 60 s", fr: "Règle : réduire la priorité si le processeur dépasse 25 % pendant plus de 60 s", tr: "Kural: CPU 60 saniyeden uzun süre %25'i aşarsa önceliği düşür", tw: "規則：當 CPU > 25% 持續超過 60 秒時降低優先順序"), Act::RuleLower),
                     MI::Item(t!("Правило: уведомлять при ЦП > 25% дольше 60 с", "Rule: notify when CPU > 25% for over 60 s", ja: "ルール: CPU が 60 秒を超えて 25% を超えたら通知する", pt: "Regra: avisar quando a CPU > 25% por mais de 60 s", zh: "规则：CPU 超过 25% 持续 60 秒以上时通知", es: "Regla: avisar si la CPU supera el 25% durante más de 60 s", de: "Regel: benachrichtigen, wenn CPU > 25 % länger als 60 s", fr: "Règle : avertir si le processeur dépasse 25 % pendant plus de 60 s", tr: "Kural: CPU 60 saniyeden uzun süre %25'i aşarsa bildir", tw: "規則：當 CPU > 25% 持續超過 60 秒時通知"), Act::RuleNotify),
                 ]);
+                if self.selected_row().is_some_and(|r| priority_rule_name(&self.data.borrow().procs, &r.pids).is_some()) {
+                    v.push(priority_rule_menu());
+                }
                 v
             }
             Page::Services => vec![MI::Item(t!("Запустить службу", "Start service", ja: "サービスを開始", pt: "Iniciar serviço", zh: "启动服务", es: "Iniciar servicio", de: "Dienst starten", fr: "Démarrer le service", tr: "Hizmeti başlat", tw: "啟動服務"), Act::SvcStart), MI::Item(t!("Остановить службу", "Stop service", ja: "サービスを停止", pt: "Parar serviço", zh: "停止服务", es: "Detener servicio", de: "Dienst beenden", fr: "Arrêter le service", tr: "Hizmeti durdur", tw: "停止服務"), Act::SvcStop)],
             Page::Startup => vec![MI::Item(t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"), Act::StartEnable), MI::Item(t!("Отключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"), Act::StartDisable), MI::Sep, MI::Item(t!("Открыть расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在位置", es: "Abrir ubicación del archivo", de: "Dateispeicherort öffnen", fr: "Ouvrir l’emplacement du fichier", tr: "Dosya konumunu aç", tw: "開啟檔案位置"), Act::OpenDir)],
-            Page::Rules => vec![MI::Item(t!("Удалить правило", "Delete rule", ja: "ルールを削除", pt: "Excluir regra", zh: "删除规则", es: "Eliminar regla", de: "Regel löschen", fr: "Supprimer la règle", tr: "Kuralı sil", tw: "刪除規則"), Act::RuleDelete)],
+            Page::Rules => {
+                let rule = self.selected_row().and_then(|r| r.key.parse::<usize>().ok())
+                    .and_then(|i| self.data.borrow().rules.get(i).cloned());
+                let enabled = rule.as_ref().is_some_and(|r| r.enabled);
+                let mut items = vec![
+                    MI::Check(t!("Включено", "Enabled", ja: "有効", pt: "Ativada", zh: "已启用", es: "Activada", de: "Aktiviert", fr: "Activée", tr: "Etkin", tw: "已啟用", ko: "사용"), Act::RuleToggle, enabled),
+                    MI::Item(t!("Удалить правило", "Delete rule", ja: "ルールを削除", pt: "Excluir regra", zh: "删除规则", es: "Eliminar regla", de: "Regel löschen", fr: "Supprimer la règle", tr: "Kuralı sil", tw: "刪除規則"), Act::RuleDelete),
+                ];
+                if rule.is_some_and(|r| matches!(r.act, store::RuleAct::Priority(_))) {
+                    items.insert(0, priority_rule_menu());
+                }
+                items
+            }
             Page::Boost => vec![MI::Item(t!("Включить", "Enable", ja: "有効にする", pt: "Ativar", zh: "启用", es: "Habilitar", de: "Aktivieren", fr: "Activer", tr: "Etkinleştir", tw: "啟用"), Act::BoostOn), MI::Item(t!("Выключить", "Disable", ja: "無効にする", pt: "Desativar", zh: "禁用", es: "Deshabilitar", de: "Deaktivieren", fr: "Désactiver", tr: "Devre dışı bırak", tw: "停用"), Act::BoostOff)],
             _ => vec![],
         }
@@ -1169,17 +1197,26 @@ impl App {
             Page::Startup => return self.act_startup(&row, act),
             Page::Boost => return self.act_boost(&row, act),
             Page::Rules => {
-                if act == Act::RuleDelete {
-                    if let Ok(i) = row.key.parse::<usize>() {
-                        let mut d = self.data.borrow_mut();
-                        if i < d.rules.len() {
-                            d.rules.remove(i);
+                if let Ok(i) = row.key.parse::<usize>() {
+                    let mut d = self.data.borrow_mut();
+                    if i < d.rules.len() {
+                        match act {
+                            Act::RuleDelete => { d.rules.remove(i); }
+                            Act::RuleToggle => { d.rules[i].enabled = !d.rules[i].enabled; }
+                            Act::RulePriority(class) => {
+                                let name = d.rules[i].proc.clone();
+                                if !matches!(d.rules[i].act, store::RuleAct::Priority(_)) { return; }
+                                let enabled = d.rules[i].enabled;
+                                store::set_priority_rule(&mut d.rules, &name, class);
+                                d.rules[i].enabled = enabled;
+                            }
+                            _ => return,
                         }
+                        d.reset_rule_timers();
                     }
-                    self.save_settings();
-                    self.toast(t!("Правило удалено", "Rule deleted", ja: "ルールを削除しました", pt: "Regra excluída", zh: "已删除规则", es: "Regla eliminada", de: "Regel gelöscht", fr: "Règle supprimée", tr: "Kural silindi", tw: "已刪除規則"));
-                    self.rebuild();
                 }
+                self.save_settings();
+                self.rebuild();
                 return;
             }
             _ => {}
@@ -1268,6 +1305,15 @@ impl App {
                     self.toast(t!("Командная строка скопирована", "Command line copied", ja: "コマンド ラインをコピーしました", pt: "Linha de comando copiada", zh: "已复制命令行", es: "Línea de comandos copiada", de: "Befehlszeile kopiert", fr: "Ligne de commande copiée", tr: "Komut satırı kopyalandı", tw: "已複製命令列"));
                 }
             }
+            Act::RulePriority(class) => {
+                let mut d = self.data.borrow_mut();
+                let Some(name) = priority_rule_name(&d.procs, &pids) else { return };
+                store::set_priority_rule(&mut d.rules, &name, class);
+                d.reset_rule_timers();
+                drop(d);
+                self.save_settings();
+                self.toast(t!("Всегда использовать приоритет", "Always use priority", ja: "常に使用する優先度", pt: "Sempre usar prioridade", zh: "始终使用优先级", es: "Usar siempre la prioridad", de: "Priorität immer verwenden", fr: "Toujours utiliser la priorité", tr: "Her zaman bu önceliği kullan", tw: "一律使用優先順序", ko: "항상 우선순위 사용"));
+            }
             Act::RuleLower | Act::RuleNotify => {
                 let name = {
                     let d = self.data.borrow();
@@ -1280,7 +1326,7 @@ impl App {
                     if d.rules.iter().any(|r| r.proc == name && r.act == act) {
                         t!("Такое правило уже есть (страница «Правила»)", "This rule already exists ('Rules' page)", ja: "このルールはすでに存在します (「ルール」ページ)", pt: "Esta regra já existe (página 'Regras')", zh: "该规则已存在（「规则」页面）", es: "Esta regla ya existe (página «Reglas»)", de: "Diese Regel gibt es bereits (Seite „Regeln“)", fr: "Cette règle existe déjà (page « Règles »)", tr: "Bu kural zaten var ('Kurallar' sayfası)", tw: "此規則已存在（「規則」頁面）").to_string()
                     } else {
-                        d.rules.push(store::Rule { proc: name.clone(), cpu: 25.0, secs: 60, act, hits: 0 });
+                        d.rules.push(store::Rule { proc: name.clone(), cpu: 25.0, secs: 60, act, hits: 0, enabled: true });
                         tf!("Правило добавлено: «{name}» — ЦП > 25% дольше 60 с", "Rule added: '{name}' - CPU > 25% for over 60 s", ja: "ルールを追加しました: '{name}' - CPU が 60 秒を超えて 25% 超", pt: "Regra adicionada: '{name}' - CPU > 25% por mais de 60 s", zh: "已添加规则：「{name}」——CPU 超过 25% 持续 60 秒以上", es: "Regla añadida: «{name}»: CPU > 25% durante más de 60 s", de: "Regel hinzugefügt: „{name}“ - CPU > 25 % länger als 60 s", fr: "Règle ajoutée : « {name} » — processeur > 25 % pendant plus de 60 s", tr: "Kural eklendi: '{name}' - CPU 60 saniyeden uzun süre %25'i aştı", tw: "已新增規則：「{name}」——CPU > 25% 持續超過 60 秒")
                     }
                 };
@@ -1382,6 +1428,17 @@ impl App {
     }
 
     // ================= окно, тема, настройки =================
+    pub fn refresh_system_theme(&self) {
+        // Setting changes can arrive synchronously during another UI operation.
+        let (Ok(data), Ok(ui)) = (self.data.try_borrow(), self.ui.try_borrow_mut()) else { return };
+        let changed = follows_changed_theme(data.cfg.theme, ui.th.dark, sys::system_dark);
+        drop(ui);
+        drop(data);
+        if changed {
+            self.apply_theme();
+        }
+    }
+
     pub fn apply_theme(&self) {
         let dark = {
             let d = self.data.borrow();
@@ -1394,7 +1451,7 @@ impl App {
         let th = theme(dark);
         self.ui.borrow_mut().th = th;
         if let Some(h) = self.win.handle.hwnd() {
-            sys::set_dark_titlebar(h, dark);
+            sys::set_titlebar(h, th);
         }
         unsafe {
             let old = self.edit_brush.replace(winapi::um::wingdi::CreateSolidBrush(th.panel.c()) as isize);
@@ -1404,7 +1461,7 @@ impl App {
         }
         set_menu_theme(dark);
         self.invalidate();
-        if let Some(h) = self.search.handle.hwnd() {
+        for h in [self.search.handle.hwnd(), self.run_input.handle.hwnd()].into_iter().flatten() {
             unsafe { InvalidateRect(h, null(), 1) };
         }
     }
@@ -1427,6 +1484,7 @@ impl App {
     }
 
     pub fn show_window(&self) {
+        self.refresh_system_theme();
         self.win.set_visible(true);
         if let Some(h) = self.win.handle.hwnd() {
             unsafe {
@@ -1537,9 +1595,54 @@ pub fn set_menu_theme(dark: bool) {
     }
 }
 
+fn follows_changed_theme(mode: u8, dark: bool, system_dark: impl FnOnce() -> bool) -> bool {
+    mode == 2 && dark != system_dark()
+}
+
+// A process tree or user group can contain different executables. Such a
+// selection must not silently create a rule for just its first process.
+fn priority_rule_name(procs: &[Proc], pids: &[u32]) -> Option<String> {
+    let names: HashSet<String> = pids.iter().map(|pid|
+        procs.iter().find(|p| p.pid == *pid).map(|p| p.name.to_lowercase())
+    ).collect::<Option<_>>()?;
+    if names.len() != 1 { return None; }
+    let name = names.into_iter().next()?;
+    (!CRITICAL.contains(&name.as_str())).then_some(name)
+}
+
+fn priority_rule_menu() -> MI {
+    MI::Sub(t!("Всегда использовать приоритет", "Always use priority", ja: "常に使用する優先度", pt: "Sempre usar prioridade", zh: "始终使用优先级", es: "Usar siempre la prioridad", de: "Priorität immer verwenden", fr: "Toujours utiliser la priorité", tr: "Her zaman bu önceliği kullan", tw: "一律使用優先順序", ko: "항상 우선순위 사용"), sys::PRIORITIES.iter().map(|p| MI::Item(p.0, Act::RulePriority(p.1))).collect())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn theme_changes_only_in_system_mode() {
+        for dark in [true, false] {
+            assert!(super::follows_changed_theme(2, dark, || !dark));
+            assert!(!super::follows_changed_theme(2, dark, || dark));
+            for manual in [0, 1] {
+                assert!(!super::follows_changed_theme(manual, dark, || unreachable!()));
+            }
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn priority_rule_selection_requires_one_noncritical_executable() {
+        let proc = |pid, name: &str| Proc {
+            pid, ppid: 0, name: name.into(), exe: None, cpu: 0.0, avg: 0.0,
+            mem: 0, commit: 0, disk: 0.0, net: 0.0, gpu: 0.0,
+            reasons: vec![], title: None, user: String::new(),
+        };
+        let procs = vec![proc(1, "App.EXE"), proc(2, "app.exe"), proc(3, "other.exe"), proc(4, "LSASS.EXE")];
+        assert_eq!(priority_rule_name(&procs, &[1, 2]).as_deref(), Some("app.exe"));
+        assert_eq!(priority_rule_name(&procs, &[1, 3]), None);
+        assert_eq!(priority_rule_name(&procs, &[1, 99]), None);
+        assert_eq!(priority_rule_name(&procs, &[4]), None);
+        assert_eq!(priority_rule_name(&procs, &[]), None);
+    }
 
     #[test]
     fn descendants_collects_all_once() {
@@ -1550,4 +1653,3 @@ mod tests {
         assert_eq!(descendants(&parents, &[9]), vec![9]);
     }
 }
-

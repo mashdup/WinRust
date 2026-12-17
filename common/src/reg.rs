@@ -111,7 +111,7 @@ pub fn values(path: &str) -> Vec<(String, u32, Vec<u8>)> {
 /// REG_SZ / REG_EXPAND_SZ data as text (as stored: %VARS% not expanded); None for other types.
 pub fn text(ty: u32, b: &[u8]) -> Option<String> {
     (ty == 1 || ty == 2).then(|| {
-        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = b.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
         String::from_utf16_lossy(&u).trim_end_matches('\0').to_string()
     })
 }

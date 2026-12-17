@@ -111,7 +111,7 @@ pub fn cmdline(pid: u32) -> Option<String> {
             if !read(params + 0x70, us.as_mut_ptr().cast(), 16) {
                 return None;
             }
-            let len = u16::from_le_bytes([us[0], us[1]]) as usize;
+            let len = crate::utf16::whole_units(u16::from_le_bytes([us[0], us[1]]) as usize);
             let buf = usize::from_le_bytes(us[8..16].try_into().ok()?);
             let mut w = vec![0u16; len / 2];
             if !read(buf, w.as_mut_ptr().cast(), len) {
@@ -138,7 +138,8 @@ pub fn kill(pid: u32) {
 /// (`/factory ... -Embedding`) are other explorer.exe processes and must stay.
 fn is_shell_cmdline(c: &str) -> bool {
     let mut s = c.trim_end().to_ascii_lowercase();
-    if let Some(r) = s.strip_suffix("/nouaccheck") {
+    // Switches Windows adds to the shell's own start (#512: /LOADSAVEDWINDOWS after a restart).
+    while let Some(r) = ["/nouaccheck", "/loadsavedwindows"].iter().find_map(|f| s.strip_suffix(f)) {
         if !r.ends_with(char::is_whitespace) {
             return false;
         }
@@ -152,8 +153,11 @@ pub fn shell_explorers() -> Vec<u32> {
     pids("explorer.exe").into_iter().filter(|&p| cmdline(p).is_some_and(|c| is_shell_cmdline(&c))).collect()
 }
 
-pub fn kill_shell_explorers() {
-    shell_explorers().into_iter().for_each(kill);
+/// How many shell Explorers were ended.
+pub fn kill_shell_explorers() -> usize {
+    let v = shell_explorers();
+    v.iter().for_each(|&p| kill(p));
+    v.len()
 }
 
 /// Whether this process runs with an elevated (administrator) token.
@@ -170,16 +174,13 @@ pub fn elevated() -> bool {
     }
 }
 
-/// Starts Explorer as the shell with the user's normal token. Started straight from an unelevated process: under the
-/// `runas /trustlevel` token it is a shell that never shows a Store app (Settings stays a blue splash, its window cloaked).
-/// That token is only for an elevated caller, which must not hand Explorer its admin rights.
+/// Starts Explorer as the shell with the user's normal token. From an elevated caller (the installer's uninstall, the bar)
+/// that is the session's own token (`launch`): under the old `runas /trustlevel` one Explorer was a shell that never showed
+/// a Store app, so after uninstalling WinRust Start and Settings did not open until a restart.
 pub fn start_shell_explorer() -> std::io::Result<()> {
-    use std::{os::windows::process::CommandExt, process::Command};
-    if elevated() {
-        Command::new("runas.exe").args(["/trustlevel:0x20000", r"C:\Windows\explorer.exe"]).creation_flags(0x0800_0000).status().map(|_| ())
-    } else {
-        Command::new(r"C:\Windows\explorer.exe").spawn().map(|_| ())
-    }
+    // rs-shell's stand-in shell (#242) would keep the shell window and stop Explorer from taking the desktop (#498)
+    pids("ShellAppRuntime.exe").into_iter().for_each(kill);
+    crate::launch::executable_args(std::path::Path::new(r"C:\Windows\explorer.exe"), &[]).then_some(()).ok_or_else(|| std::io::Error::other("explorer.exe was not started"))
 }
 
 #[cfg(test)]
@@ -191,6 +192,8 @@ mod tests {
         assert!(is_shell_cmdline(r"C:\Windows\explorer.exe"));
         assert!(is_shell_cmdline(r#""C:\Windows\explorer.exe""#));
         assert!(is_shell_cmdline(r#""C:\Windows\EXPLORER.EXE" /NoUACCheck "#));
+        assert!(is_shell_cmdline(r"C:\Windows\explorer.exe /LOADSAVEDWINDOWS"));
+        assert!(is_shell_cmdline(r"C:\Windows\explorer.exe /NoUACCheck /LOADSAVEDWINDOWS"));
         assert!(!is_shell_cmdline(r"C:\Windows\explorer.exe C:\Users"));
         assert!(!is_shell_cmdline(r"C:\Windows\explorer.exe /factory,{5BD95610-9434-43C2-886C-57852CC8A120} -Embedding"));
         assert!(!is_shell_cmdline(r"C:\Windows\explorer.exe ms-settings:"));
@@ -211,6 +214,7 @@ mod tests {
         let mut child = std::process::Command::new("cmd").args(["/c", "ping -n 30 127.0.0.1 >nul"]).spawn().unwrap();
         let kids = super::children(&[std::process::id()]);
         let _ = child.kill();
+        let _ = child.wait();
         assert!(kids.contains(&child.id()), "{kids:?}");
         assert!(super::children(&[]).is_empty());
     }

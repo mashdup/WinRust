@@ -70,7 +70,7 @@ pub(crate) fn uninstall() -> Result<(), String> {
     journal()?.undo()?;
     let _ = run("taskkill", &["/f", "/im", "rs-launcher.exe"]);
     let _ = run("reg", &["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "rs-launcher", "/f"]);
-    let _ = run("schtasks", &["/delete", "/tn", "rs-launcher", "/f"]);
+    let _ = crate::task::delete("rs-launcher");
     let k = svc_key("WSearch");
     if svc_mode(reg_dword(&k, "Start"), reg_dword(&k, "DelayedAutostart")).is_some_and(|m| m.ends_with("auto")) {
         let _ = run("sc.exe", &["start", "WSearch"]);
@@ -78,5 +78,9 @@ pub(crate) fn uninstall() -> Result<(), String> {
     // run the unpacked copy: an exe cannot delete itself, so the installed one would leave its folder behind
     let files = with_payload(&["rs.exe"], |src| run(src.join("rs.exe").to_str().unwrap(), &["--uninstall"]));
     let _ = fs::remove_dir_all(prog_dir());
+    // what the text search remembered about the user's files (the registry backups next to it stay)
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let _ = fs::remove_file(std::path::Path::new(&local).join(r"rs-search\content.bin"));
+    }
     files
 }

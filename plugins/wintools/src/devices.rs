@@ -65,7 +65,7 @@ fn load() {
         devs.push(Dev { data: d, name, class: property(set, &d, SPDRP_CLASS), maker: property(set, &d, SPDRP_MFG), hwid: property(set, &d, SPDRP_HARDWAREID), problem, absent });
     }
     let tree = ctl_h(0);
-    send(tree, TVM_DELETEITEM, 0, TVI_ROOT as isize);
+    send(tree, TVM_DELETEITEM, 0, TVI_ROOT);
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, d) in devs.iter().enumerate() {
         let mut b = [0u16; 256];
@@ -118,7 +118,7 @@ fn describe() {
 }
 
 fn change(h: HWND, enable: bool) {
-    let Some(mut d) = selected_dev() else { return };
+    let Some(d) = selected_dev() else { return };
     if !enable {
         if PROTECTED.contains(&d.class.to_lowercase().as_str()) {
             return info(h, t!("Это устройство нужно самой системе, отключать его здесь нельзя", "Windows needs this device; it cannot be disabled here"));
@@ -132,7 +132,7 @@ fn change(h: HWND, enable: bool) {
     p.StateChange = if enable { DICS_ENABLE } else { DICS_DISABLE };
     p.Scope = DICS_FLAG_GLOBAL;
     let ok = unsafe {
-        SetupDiSetClassInstallParamsW(SET.get(), &d.data, &p.ClassInstallHeader, size_of::<SP_PROPCHANGE_PARAMS>() as u32) != 0 && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, SET.get(), &mut d.data) != 0
+        SetupDiSetClassInstallParamsW(SET.get(), &d.data, &p.ClassInstallHeader, size_of::<SP_PROPCHANGE_PARAMS>() as u32) != 0 && SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, SET.get(), &d.data) != 0
     };
     if ok {
         load();

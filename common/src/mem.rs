@@ -128,7 +128,7 @@ mod tests {
         assert!(should_purge(Lists { free: 100 << 20, standby: 4 * gb }, 16 * gb));
         assert!(!should_purge(Lists { free: 2 * gb, standby: 4 * gb }, 16 * gb), "enough free memory");
         assert!(!should_purge(Lists { free: 100 << 20, standby: 500 << 20 }, 16 * gb), "nothing worth dropping");
-        assert!(should_purge(Lists { free: 1 * gb, standby: 8 * gb }, 64 * gb), "5% of 64 GB is 3.2 GB");
+        assert!(should_purge(Lists { free: gb, standby: 8 * gb }, 64 * gb), "5% of 64 GB is 3.2 GB");
     }
 
     #[test]

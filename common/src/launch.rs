@@ -70,7 +70,7 @@ pub fn program(target: &str) -> bool {
 }
 
 /// Starts an executable with arguments using the desktop user's normal token.
-pub(crate) fn executable_args(exe: &Path, args: &[&str]) -> bool {
+pub fn executable_args(exe: &Path, args: &[&str]) -> bool {
     use std::{os::windows::process::CommandExt, process::Stdio};
     if elevated() {
         let mut cmdline = quoted_arg(&exe.to_string_lossy());

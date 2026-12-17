@@ -18,7 +18,7 @@ pub(crate) fn hex(b: &[u8]) -> String {
 }
 
 pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
@@ -27,6 +27,30 @@ pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
 /// `v0.5.4` -> [0, 5, 4]; compared lexicographically.
 pub(crate) fn ver(s: &str) -> Option<Vec<u64>> {
     s.strip_prefix('v')?.split('.').map(|p| p.parse().ok()).collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum VersionAction {
+    Rollback,
+    UpToDate,
+    Proceed,
+}
+
+/// Decides whether `new_v` is a rollback, already completely installed, or should be applied.
+/// `recorded` is `version.txt` (written only after every file in a release succeeded);
+/// `running_own` is the installed `WinRust.exe`'s own version when running from Program Files.
+///
+/// Rollbacks are checked against the highest known version so a fresh install or newer `WinRust.exe`
+/// never downgrades (#429). Up-to-date skips trust `recorded` when present so a partial update that
+/// replaced `WinRust.exe` before another file failed still retries the remaining files (#648).
+pub(crate) fn version_action(new_v: &[u64], recorded: Option<&[u64]>, running_own: Option<&[u64]>) -> VersionAction {
+    if recorded.max(running_own).is_some_and(|floor| new_v < floor) {
+        return VersionAction::Rollback;
+    }
+    if recorded.or(running_own).is_some_and(|done| new_v == done) {
+        return VersionAction::UpToDate;
+    }
+    VersionAction::Proceed
 }
 
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
@@ -119,5 +143,36 @@ mod tests {
         assert_eq!(unhex(&hex(&[0, 255, 16])), Some(vec![0, 255, 16]));
         assert_eq!(unhex("abc"), None);
         assert_eq!(unhex("zz"), None);
+    }
+
+    #[test]
+    fn partial_update_retries_when_exe_is_newer_than_version_file() {
+        let v3 = ver("v0.8.3").unwrap();
+        let v4 = ver("v0.8.4").unwrap();
+        let v5 = ver("v0.8.5").unwrap();
+        // WinRust.exe updated to v0.8.4, another plugin failed so version.txt stayed at v0.8.3 (#648)
+        assert_eq!(version_action(&v4, Some(&v3), Some(&v4)), VersionAction::Proceed);
+        // Rollback below the already-updated WinRust.exe is still refused (#429)
+        assert_eq!(version_action(&v3, Some(&v3), Some(&v4)), VersionAction::Rollback);
+        // A still-newer release also proceeds
+        assert_eq!(version_action(&v5, Some(&v3), Some(&v4)), VersionAction::Proceed);
+    }
+
+    #[test]
+    fn fresh_and_complete_installs_keep_existing_version_guards() {
+        let v3 = ver("v0.8.3").unwrap();
+        let v4 = ver("v0.8.4").unwrap();
+        let v5 = ver("v0.8.5").unwrap();
+        // Fresh install before version.txt exists (#429)
+        assert_eq!(version_action(&v3, None, Some(&v4)), VersionAction::Rollback);
+        assert_eq!(version_action(&v4, None, Some(&v4)), VersionAction::UpToDate);
+        assert_eq!(version_action(&v5, None, Some(&v4)), VersionAction::Proceed);
+        // Complete install with matching version.txt
+        assert_eq!(version_action(&v3, Some(&v4), Some(&v4)), VersionAction::Rollback);
+        assert_eq!(version_action(&v4, Some(&v4), Some(&v4)), VersionAction::UpToDate);
+        assert_eq!(version_action(&v5, Some(&v4), Some(&v4)), VersionAction::Proceed);
+        // Running from outside Program Files (running_own is None)
+        assert_eq!(version_action(&v4, Some(&v4), None), VersionAction::UpToDate);
+        assert_eq!(version_action(&v4, None, None), VersionAction::Proceed);
     }
 }

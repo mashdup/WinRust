@@ -306,7 +306,7 @@ impl Fonts {
 }
 
 pub fn blend(d: u32, s: u32, a: u32) -> u32 {
-    let ch = |sh: u32| (((s >> sh) & 255) * a + ((d >> sh) & 255) * (255 - a)) / 255 << sh;
+    let ch = |sh: u32| ((((s >> sh) & 255) * a + ((d >> sh) & 255) * (255 - a)) / 255) << sh;
     ch(16) | ch(8) | ch(0)
 }
 

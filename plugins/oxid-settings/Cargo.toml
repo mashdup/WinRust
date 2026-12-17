@@ -1,0 +1,21 @@
+[package]
+name = "oxid-settings"
+version = "0.1.0"
+edition = "2024"
+description = "Oxid's settings: a Liquid Glass dock for WinRust, drawn with rust-glass"
+
+[[bin]]
+name = "oxid-settings"
+path = "src/main.rs"
+
+[dependencies]
+winrust-common = { path = "../../common" }
+rust-glass = { path = "../../vendor/rust-glass" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "webp"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+embed-resource = "3"
+
+[lints]
+workspace = true

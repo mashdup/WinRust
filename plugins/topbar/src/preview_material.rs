@@ -106,7 +106,7 @@ impl Frame {
 }
 
 fn premultiply(pixels: &mut [u8], mask: &[u8]) {
-    for (p, &a) in pixels.chunks_exact_mut(4).zip(mask.iter().step_by(4)) {
+    for (p, &a) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(mask.iter().step_by(4)) {
         if a != 255 {
             for c in &mut p[..3] { *c = ((u16::from(*c) * u16::from(a) + 127) / 255) as u8; }
         }

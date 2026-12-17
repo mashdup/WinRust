@@ -3,6 +3,7 @@
 //! shortcut: always horizontal (a side bar or the dock is a plain strip here), the primary monitor's scale, no tooltips,
 //! previews or app menus; a button with several windows steps through them.
 use super::*;
+use super::workarea::{bar_rect, work};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR};
 
 thread_local! {
@@ -37,17 +38,28 @@ fn rect([left, top, right, bottom]: [i32; 4]) -> RECT {
 
 /// Every monitor but the primary one.
 pub unsafe fn others() -> Vec<[i32; 4]> {
+    monitors().into_iter().map(|(m, _)| m).collect()
+}
+
+/// Every monitor but the primary one and its current work area, for the drift check in main.
+pub(crate) unsafe fn work_areas() -> Vec<([i32; 4], [i32; 4])> {
+    if !enabled() { return Vec::new(); }
+    monitors()
+}
+
+/// Every monitor but the primary one: (monitor rect, current work area).
+unsafe fn monitors() -> Vec<([i32; 4], [i32; 4])> {
     unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> i32 {
         let mut mi: MONITORINFO = zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         if GetMonitorInfoW(m, &mut mi) != 0 && mi.dwFlags & 1 == 0 {
             // MONITORINFOF_PRIMARY
-            let r = mi.rcMonitor;
-            (*(lp as *mut Vec<[i32; 4]>)).push([r.left, r.top, r.right, r.bottom]);
+            let (r, w) = (mi.rcMonitor, mi.rcWork);
+            (*(lp as *mut Vec<([i32; 4], [i32; 4])>)).push(([r.left, r.top, r.right, r.bottom], [w.left, w.top, w.right, w.bottom]));
         }
         1
     }
-    let mut v: Vec<[i32; 4]> = Vec::new();
+    let mut v: Vec<([i32; 4], [i32; 4])> = Vec::new();
     EnumDisplayMonitors(null_mut(), null(), Some(each), &mut v as *mut _ as LPARAM);
     v
 }
@@ -56,14 +68,11 @@ fn height() -> i32 {
     if vert() { sc(BAR_H) } else { bar_h() }
 }
 
-/// The bar's rectangle on a monitor.
-fn bar_rect(m: [i32; 4], h: i32, top: bool) -> [i32; 4] {
-    if top { [m[0], m[1], m[2], m[1] + h] } else { [m[0], m[3] - h, m[2], m[3]] }
-}
-
-/// What stays for maximized windows when the bar takes `strip` pixels.
-fn work(m: [i32; 4], strip: i32, top: bool) -> [i32; 4] {
-    if top { [m[0], m[1] + strip, m[2], m[3]] } else { [m[0], m[1], m[2], m[3] - strip] }
+/// True when the bar has to place itself again: some other monitor's work area is not what its bar reserves (#601).
+/// `primary` is the primary monitor's (reserved, current) work area, `None` when it could not be read.
+pub(crate) unsafe fn drifted(primary: Option<([i32; 4], [i32; 4])>) -> bool {
+    let strip = if i18n::style::autohide() { 0 } else { height() };
+    workarea::drifted(primary, &work_areas(), strip, at_top())
 }
 
 /// Creates, moves or removes the bars to match the monitors and settings. Called whenever the main bar is placed.
@@ -81,10 +90,15 @@ pub(crate) unsafe fn sync() {
         apply_opacity(w);
         let b = bar_rect(m, height(), at_top());
         SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);
-        set_work_area(rect(work(m, if i18n::style::autohide() { 0 } else { height() }, at_top())));
+        set_work_area(rect(wanted_work(m)));
         InvalidateRect(w, null(), 0);
     }
     update(BAR.load(Relaxed) as HWND);
+}
+
+/// The work area a bar's monitor should have.
+fn wanted_work(m: [i32; 4]) -> [i32; 4] {
+    work(m, if i18n::style::autohide() { 0 } else { height() }, at_top())
 }
 
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.
@@ -146,6 +160,11 @@ fn row(w: i32, n: i32, gap: i32, max: i32, side: i32, left: bool) -> (i32, i32) 
     let used = n * (bw + gap) - gap;
     (if left { gap } else { ((w - used) / 2).max(gap) }, bw)
 }
+
+/// A button is about 1.5x the icon wide with a hair of air between buttons: tighter than Windows' 8 px padding so the row
+/// stays compact while the icons themselves are large (24 px through the app icon size, see `icon_px`).
+const BTN_W: i32 = 36; // button width, logical px
+const BTN_GAP: i32 = 2; // gap between buttons, logical px
 
 fn clock_w() -> i32 {
     sc(96)
@@ -238,7 +257,7 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
     if crate::opt(crate::Opt::OwnMonitor) == 0 {
         return (0..BTNS.with_borrow(|b| b.len())).collect();
     }
-    let m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) as isize;
+    let m = crate::mon_id(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST));
     BTNS.with_borrow(|b| {
         let own = |i: &usize| b[*i].mon == m;
         // Start, then pins with no window here (their primary entry launches), then this monitor's buttons
@@ -249,12 +268,12 @@ unsafe fn shown(w: HWND) -> Vec<usize> {
 
 unsafe fn geometry(width: i32, n: i32) -> (i32, i32, i32) {
     let tray = TAPPS.with_borrow(|t| t.len().min(8)) as i32 * sc(TRAY_W); // shortcut: room for 8 kept icons before they meet the buttons
-    let (x0, bw) = row(width, n, sc(4), sc(44), clock_w() + tray, i18n::style::align_left());
+    let (x0, bw) = row(width, n, sc(BTN_GAP), sc(BTN_W), clock_w() + tray, i18n::style::align_left());
     (x0, bw, n)
 }
 
 unsafe fn slots(width: i32, list: &[usize]) -> Vec<(i32, i32)> {
-    let gap = sc(4);
+    let gap = sc(BTN_GAP);
     if !crate::uncombine() {
         let (x0, bw, _) = geometry(width, list.len() as i32);
         return (0..list.len()).map(|slot| (x0 + slot as i32 * (bw + gap), bw)).collect();
@@ -270,7 +289,7 @@ unsafe fn slots(width: i32, list: &[usize]) -> Vec<(i32, i32)> {
     let labeled_n = labeled.iter().filter(|&&on| on).count() as i32;
     let compact_n = labeled.len() as i32 - labeled_n;
     let avail = (width - side - 2 * gap).max(1);
-    let (bw, lw) = crate::compute_widths(avail, gap, compact_n, labeled_n, sc(15), sc(44), sc(160));
+    let (bw, lw) = crate::compute_widths(avail, gap, compact_n, labeled_n, sc(15), sc(44), sc(160), false);
     let row_w = compact_n * bw + labeled_n * lw + (labeled.len() as i32 - 1).max(0) * gap;
     let right_limit = width - side - gap - row_w;
     let mut cur = if i18n::style::align_left() { gap } else { ((width - row_w) / 2).min(right_limit).max(gap) };
@@ -343,7 +362,8 @@ unsafe fn paint(hwnd: HWND) {
                 fill(dc, r, mix(pal().bg, pal().text, 0.05), sc(8));
             }
             if i == 0 {
-                let (t, g, cx) = (sc(8), sc(1).max(1), (r.left + r.right) / 2);
+                // four tiles, about as large as the app icons
+                let (t, g, cx) = (sc(10), sc(2).max(1), (r.left + r.right) / 2);
                 for (dx, dy) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
                     let (px, py) = (cx + if dx < 0 { -t - g } else { g }, mid + if dy < 0 { -t - g } else { g });
                     fill(dc, RECT { left: px, top: py, right: px + t, bottom: py + t }, pal().accent, sc(3));
@@ -358,23 +378,19 @@ unsafe fn paint(hwnd: HWND) {
             if labeled {
                 let isz = icon_px().min(labeled_icon_cap()).min((bot - top - sc(8)).max(sc(12)));
                 let ix = x + sc(8);
-                if !ic.is_null() {
-                    DrawIconEx(dc, ix, mid - isz / 2 - sc(1), ic, isz, isz, 0, null_mut(), DI_NORMAL);
-                }
+                task_icon(dc, ic, ix, mid - isz / 2 - sc(1), isz, att, &b.wins);
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
                 let tc = if act || att { pal().text } else if min { mix(pal().dim, pal().text, 0.3) } else { mix(pal().text, pal().dim, 0.15) };
                 text(dc, &b.title, RECT { left: ix + isz + sc(6), top, right: x + bw - sc(8), bottom: bot - sc(2) }, tc, DT_LEFT);
                 let pw = if act { sc(24) } else { sc(8) };
                 let col = if act || att { pal().accent } else if min { mix(pal().dim, pal().bg, 0.45) } else { pal().dim };
-                fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, col, sc(3));
+                app_mark(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, bw, &b.wins, col, act || att, false);
             } else {
                 let isz = icon_px().min(bw - sc(6));
-                if !ic.is_null() {
-                    DrawIconEx(dc, x + (bw - isz) / 2, mid - isz / 2 - sc(2), ic, isz, isz, 0, null_mut(), DI_NORMAL);
-                }
+                task_icon(dc, ic, x + (bw - isz) / 2, mid - isz / 2 - sc(2), isz, att, &b.wins);
                 if !away && !b.wins.is_empty() {
                     let pw = if act { sc(18) } else { sc(6) };
-                    fill(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, if act || att { pal().accent } else { pal().dim }, sc(3));
+                    app_mark(dc, RECT { left: x + (bw - pw) / 2, top: bot - sc(4), right: x + (bw + pw) / 2, bottom: bot - sc(1) }, bw, &b.wins, if act || att { pal().accent } else { pal().dim }, act || att, false);
                 }
             }
         }
@@ -397,7 +413,7 @@ unsafe fn paint(hwnd: HWND) {
             }
             let bounds = tray_icon_bounds(cr, kept.len(), k);
             let size = bounds.right - bounds.left;
-            DrawIconEx(dc, bounds.left, bounds.top, t[i].icon, size, size, 0, null_mut(), DI_NORMAL);
+            icon_contrast::draw(dc, bounds.left, bounds.top, t[i].icon, size);
         }
     });
 

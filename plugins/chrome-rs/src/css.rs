@@ -300,7 +300,7 @@ pub fn parse_decls(body: &str) -> Vec<Decl> {
     }).collect()
 }
 
-fn parse_rules(css: &str, out: &mut Vec<Rule>, order: &mut usize, faces: &mut Vec<FontFaceRule>) {
+fn parse_rules(css: &str, out: &mut Vec<Rule>, order: &mut usize, faces: &mut Vec<FontFaceRule>, depth: u8) {
     let (mut i, len) = (0, css.len());
     while i < len {
         let rest = &css[i..];
@@ -314,7 +314,8 @@ fn parse_rules(css: &str, out: &mut Vec<Rule>, order: &mut usize, faces: &mut Ve
                 (Some(s), b) if b.is_none_or(|b| s < b) => i += s + 1,
                 (_, Some(b)) => {
                     let end = matching_brace(css, i + b);
-                    if rest.starts_with("@media") && media_ok(&rest[6..b]) { parse_rules(&css[i + b + 1..end.min(len)], out, order, faces); }
+                    // the depth cap: a page's stylesheet must not be able to overflow the stack
+                    if depth < 32 && rest.starts_with("@media") && media_ok(&rest[6..b]) { parse_rules(&css[i + b + 1..end.min(len)], out, order, faces, depth + 1); }
                     if rest[..b].trim() == "@font-face" { faces.extend(parse_face(&css[i + b + 1..end.min(len)])); }
                     i = end + 1;
                 }
@@ -360,7 +361,7 @@ impl Sheet {
     pub fn new(sheets: &[String]) -> Sheet {
         let (mut rules, mut order) = (vec![], 0);
         let mut faces = vec![];
-        for s in sheets { parse_rules(&strip_comments(s), &mut rules, &mut order, &mut faces); }
+        for s in sheets { parse_rules(&strip_comments(s), &mut rules, &mut order, &mut faces, 0); }
         let mut sh = Sheet { faces, ..Sheet::default() };
         for (k, r) in rules.iter().enumerate() {
             let key = &r.sel.parts.last().unwrap().1;
@@ -526,7 +527,7 @@ impl V {
 }
 
 /// Recursive-descent evaluator for calc()/min()/max()/clamp() bodies into a linear (percent, px) value.
-struct Calc<'a> { c: &'a [u8], i: usize, em: f32 }
+struct Calc<'a> { c: &'a [u8], i: usize, em: f32, depth: u8 }
 
 impl Calc<'_> {
     fn ws(&mut self) { while self.c.get(self.i).is_some_and(|c| c.is_ascii_whitespace()) { self.i += 1; } }
@@ -558,6 +559,14 @@ impl Calc<'_> {
         }
     }
     fn factor(&mut self) -> Option<V> {
+        // parentheses, unary signs and nested functions all recurse through here
+        if self.depth >= 64 { return None; }
+        self.depth += 1;
+        let v = self.atom();
+        self.depth -= 1;
+        v
+    }
+    fn atom(&mut self) -> Option<V> {
         self.ws();
         let c = *self.c.get(self.i)?;
         match c {
@@ -597,7 +606,7 @@ impl Calc<'_> {
                 let end = end?;
                 let inner = std::str::from_utf8(&self.c[open + 1..end]).ok()?;
                 self.i = end + 1;
-                let args: Vec<V> = split_top(inner, ',').into_iter().map(|a| { let mut p = Calc { c: a.as_bytes(), i: 0, em: self.em }; let v = p.expr()?; p.ws(); (p.i == a.len()).then_some(v) }).collect::<Option<_>>()?;
+                let args: Vec<V> = split_top(inner, ',').into_iter().map(|a| { let mut p = Calc { c: a.as_bytes(), i: 0, em: self.em, depth: self.depth }; let v = p.expr()?; p.ws(); (p.i == a.len()).then_some(v) }).collect::<Option<_>>()?;
                 let plain = args.iter().all(|a| a.pct == 0.0);
                 match (name.as_str(), args.len()) {
                     ("calc" | "", 1) => Some(args[0]),
@@ -616,7 +625,7 @@ impl Calc<'_> {
 fn calc_eval(v: &str, em: f32) -> Option<(f32, f32)> {
     let v = v.trim();
     if !["calc(", "min(", "max(", "clamp("].iter().any(|p| v.to_ascii_lowercase().starts_with(p)) { return None; }
-    let mut p = Calc { c: v.as_bytes(), i: 0, em };
+    let mut p = Calc { c: v.as_bytes(), i: 0, em, depth: 0 };
     let r = p.expr()?;
     p.ws();
     (p.i == v.len()).then_some((r.pct, r.px))
@@ -680,16 +689,17 @@ pub fn parse_color(v: &str) -> Option<u32> { parse_color_a(v).map(|c| c.0) }
 pub fn parse_color_a(v: &str) -> Option<(u32, f32)> {
     let v = v.trim().to_ascii_lowercase();
     if let Some(h) = v.strip_prefix('#') {
+        if !h.is_ascii() { return None; } // the slices below are by byte
         let a = if h.len() == 8 { u8::from_str_radix(&h[6..], 16).ok()? as f32 / 255.0 } else if h.len() == 4 { h[3..].chars().next()?.to_digit(16)? as f32 / 15.0 } else { 1.0 };
         if a == 0.0 { return None; }
         return match h.len() {
-            3 | 4 => { let d: Vec<u32> = h.chars().take(3).map(|c| c.to_digit(16)).collect::<Option<_>>()?; Some((d[0] * 17 << 16 | d[1] * 17 << 8 | d[2] * 17, a)) }
+            3 | 4 => { let d: Vec<u32> = h.chars().take(3).map(|c| c.to_digit(16)).collect::<Option<_>>()?; Some(((d[0] * 17) << 16 | (d[1] * 17) << 8 | (d[2] * 17), a)) }
             6 | 8 => u32::from_str_radix(&h[..6], 16).ok().map(|c| (c, a)),
             _ => None,
         };
     }
     if v.starts_with("rgb") {
-        let inner = &v[v.find('(')? + 1..v.rfind(')')?];
+        let inner = v.get(v.find('(')? + 1..v.rfind(')')?)?; // "rgb)(" is not a colour
         let toks: Vec<&str> = inner.split([',', ' ', '/']).filter(|x| !x.is_empty()).collect();
         if toks.len() < 3 { return None; }
         let ch = |x: &str| x.strip_suffix('%').map_or_else(|| x.parse::<f32>().ok(), |p| p.parse::<f32>().ok().map(|n| n * 2.55));
@@ -711,10 +721,10 @@ pub fn parse_color_a(v: &str) -> Option<(u32, f32)> {
 fn background_color(v: &str) -> Option<(u32, f32)> {
     if let Some(p) = v.find("gradient(") {
         let inner = &v[p + 9..];
-        if let Some(r) = inner.find("rgb") { return parse_color_a(&inner[r..=inner[r..].find(')').map_or(inner.len() - 1, |e| r + e)]).map(|c| (c.0, 1.0)); }
+        if let Some(r) = inner.find("rgb") { return parse_color_a(&inner[r..inner[r..].find(')').map_or(inner.len(), |e| r + e + 1)]).map(|c| (c.0, 1.0)); }
         return inner.split([',', '(', ')', ' ']).find_map(parse_color).map(|c| (c, 1.0));
     }
-    if let Some(r) = v.find("rgb") { return parse_color_a(&v[r..=v[r..].find(')').map_or(v.len() - 1, |e| r + e)]); }
+    if let Some(r) = v.find("rgb") { return parse_color_a(&v[r..v[r..].find(')').map_or(v.len(), |e| r + e + 1)]); }
     split_ws(v).into_iter().find_map(parse_color_a)
 }
 
@@ -897,7 +907,7 @@ pub fn pseudo(dom: &Dom, sheet: &Sheet, id: usize, which: u8, parent: &Style) ->
     if !sheet.has_pseudo { return None; }
     let mut rules = sheet.matching(dom, id, which);
     rules.sort_by_key(|r| (r.spec, r.order));
-    let text = rules.iter().flat_map(|r| r.decls.iter()).filter(|d| d.prop == "content").next_back().and_then(|d| content_text(&d.val, dom, id))?;
+    let text = rules.iter().flat_map(|r| r.decls.iter()).rfind(|d| d.prop == "content").and_then(|d| content_text(&d.val, dom, id))?;
     (!text.is_empty()).then(|| (cascade(dom, id, parent, rules, false, sheet), text))
 }
 
@@ -1180,6 +1190,25 @@ mod tests {
         let mut p = id;
         while p != 0 { chain.push(p); p = dom.nodes[p].parent; }
         chain.iter().rev().fold(Style::root(), |ps, &i| compute(&dom, &sheet, i, &ps))
+    }
+
+    #[test]
+    fn deeply_nested_css_does_not_overflow_the_stack() {
+        for t in ["@media screen{", "calc(", "(", "-", "min("] {
+            let deep = t.repeat(50_000);
+            let _ = Sheet::new(&[deep.clone(), format!("a{{width:calc({deep}1px}}")]);
+            let _ = calc_eval(&format!("calc({deep}1px"), 16.0);
+        }
+        assert_eq!(calc_eval("calc(((1px + 2px)) * 2)", 16.0), Some((0.0, 6.0)));
+    }
+
+    #[test]
+    fn broken_colours_from_a_page_do_not_panic() {
+        for v in ["#*ы", "#ыы", "#1234567ы", "rgb)(", "rgb(1,2ы", "linear-gradient(rgb ы", "url(x) rgb(ы", "gradient("] {
+            assert_eq!(parse_color(v), None, "{v}");
+            let _ = background_color(v);
+        }
+        assert_eq!(background_color("linear-gradient(rgb(1,2,3), red)"), Some((0x010203, 1.0)));
     }
 
     #[test]

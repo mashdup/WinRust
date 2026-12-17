@@ -141,6 +141,7 @@ const ID_EXPRESS: usize = 11;
 const ID_CUSTOM: usize = 12;
 const ID_TRY: usize = 13; // "try without installing" on the first page, nothing installed yet
 const ID_SAFE: usize = 14;
+const ID_UPD_MODE: usize = 15; // custom page: switch between install / remove and "update selected" (#539)
 const MODE_CARDS: [usize; 3] = [ID_EXPRESS, ID_CUSTOM, ID_SAFE];
 pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole row toggles it
 pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks its first step
@@ -153,6 +154,19 @@ thread_local! {
     static PAGE: Cell<u8> = const { Cell::new(0) }; // 0 options, 1 components, 2 working, 3 done
     static INSTALL_MODE: Cell<usize> = const { Cell::new(ID_EXPRESS) };
     static REMOVING_ALL: Cell<bool> = const { Cell::new(false) }; // the job is "remove WinRust"
+    static UPD_ONLY: Cell<bool> = const { Cell::new(false) }; // the custom page picks components to update, nothing is added or removed (#539)
+}
+/// Ticks of the "update selected" mode, apart from SELECTED: leaving the mode keeps the install / remove choice as it was.
+static PICK: [std::sync::atomic::AtomicBool; PLUGINS.len()] = [const { std::sync::atomic::AtomicBool::new(false) }; PLUGINS.len()];
+
+/// What "update selected" can refresh: installed components, not the extras (debloat and purge would run again).
+fn updatable() -> impl Iterator<Item = usize> {
+    ready().filter(|&i| INSTALLED[i].load(Relaxed))
+}
+
+/// The picked components, in install order.
+fn picked() -> Vec<usize> {
+    updatable().filter(|&i| PICK[i].load(Relaxed)).collect()
 }
 /// What the last job did, (plugin, install?, error) in order: the done page lists it.
 pub(crate) static RESULTS: Mutex<Vec<(usize, bool, Option<String>)>> = Mutex::new(Vec::new());
@@ -184,6 +198,8 @@ pub(crate) fn diff() -> (Vec<usize>, Vec<usize>) {
 
 /// The ticks as the custom page starts: what is installed, plus the recommended components on a fresh machine.
 pub(crate) fn reset_selection() {
+    UPD_ONLY.set(false);
+    PICK.iter().for_each(|p| p.store(false, Relaxed));
     for i in ready() {
         SELECTED[i].store(selected_by_default(PLUGINS[i].name, INSTALLED[i].load(Relaxed)), Relaxed);
     }
@@ -248,6 +264,11 @@ pub(crate) fn gear_box(w: f32) -> Option<(usize, Box4)> {
 /// "Select all / none" at the right end of the components caption.
 pub(crate) fn all_box(_w: f32) -> Box4 {
     [X1 - 160.0, LIST_TOP - 28.0, X1, LIST_TOP - 6.0]
+}
+
+/// "Update selected" / "Install or remove": left of "Select all".
+fn upd_mode_box() -> Box4 {
+    [X1 - 400.0, LIST_TOP - 28.0, X1 - 176.0, LIST_TOP - 6.0]
 }
 
 /// On/off switch inside the settings panel's first row.
@@ -453,7 +474,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         let t = tf!("Новая версия {} ›", "New version {} ›", ja: "新しいバージョン {} ›", pt: "Nova versão {} ›", zh: "新版本 {} ›", es: "Nueva versión {} ›", de: "Neue Version {} ›", fr: "Nouvelle version {} ›", tr: "Yeni sürüm {} kapıda ›", tw: "新版本 {} ›", v);
         ui.text(&t, update_box(w), 12.0, 600, if hot(ID_UPDATE) { TEXT } else { ACCENT }, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
-    ui.text(&update::current(), [20.0, WIN_H - 48.0, SIDE_W - 12.0, WIN_H - 24.0], 12.0, 400, lerp(DIM, SIDE, 0.25), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    ui.text(update::current(), [20.0, WIN_H - 48.0, SIDE_W - 12.0, WIN_H - 24.0], 12.0, 400, lerp(DIM, SIDE, 0.25), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
     ui.shape([SIDE_W, FOOT_Y, w, FOOT_Y + hair], 0.0, argb(BORDER, 255));
 
     let n = PLUGINS.len();
@@ -528,7 +549,12 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         1 => {
             title(&ui, t!("Выборочная установка", "Custom installation", ja: "カスタム インストール", pt: "Instalação personalizada", zh: "自定义安装", es: "Instalación personalizada", de: "Benutzerdefinierte Installation", fr: "Installation personnalisée", tr: "Özel kurulum", tw: "自訂安裝", ko: "사용자 지정 설치"), t!("Отметьте, что должно стоять. Снятая галочка у установленного компонента удалит его.", "Tick what should be installed. Unticking an installed component removes it.", ja: "インストールするものにチェックを入れてください。インストール済みのもののチェックを外すと削除されます。", pt: "Marque o que deve ficar instalado. Desmarcar um componente instalado o remove.", zh: "勾选要安装的组件。取消勾选已安装的组件会将其移除。", es: "Marca lo que se debe instalar. Desmarcar un componente instalado lo quita.", de: "Haken Sie an, was installiert werden soll. Wenn Sie den Haken bei einer installierten Komponente entfernen, wird sie entfernt.", fr: "Cochez les composants à installer. Décocher un composant installé le supprimera.", tr: "Yüklemek istediklerini işaretle. Kurulu bir bileşenin işaretini kaldırırsan o bileşen silinir.", tw: "勾選要安裝的元件。取消勾選已安裝的元件將會移除它。", ko: "설치할 구성 요소를 선택하세요. 이미 설치된 항목의 선택을 해제하면 제거됩니다."));
             ui.text(t!("Компоненты", "Components", ja: "コンポーネント", pt: "Componentes", zh: "组件", es: "Componentes", de: "Komponenten", fr: "Composants", tr: "Bileşenler", tw: "元件", ko: "구성 요소"), [X0, LIST_TOP - 28.0, X1, LIST_TOP - 6.0], 12.0, 700, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            let all_on = chosen().filter(|&i| PLUGINS[i].bulk).count() == N_READY;
+            let upd = UPD_ONLY.get();
+            let all_on = if upd { picked().len() == updatable().count() } else { chosen().filter(|&i| PLUGINS[i].bulk).count() == N_READY };
+            if updatable().next().is_some() {
+                let mode = if upd { t!("Установка и удаление", "Install or remove", ja: "インストールと削除", pt: "Instalar ou remover", zh: "安装或移除") } else { t!("Обновить выбранные", "Update selected", ja: "選択したものを更新", pt: "Atualizar selecionados", zh: "更新所选") };
+                ui.text(mode, upd_mode_box(), 12.5, 600, if hot(ID_UPD_MODE) { TEXT } else { ACCENT }, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            }
             ui.text(if all_on { t!("Снять все", "Select none", ja: "すべて選択解除", pt: "Desmarcar tudo", zh: "全不选", es: "No seleccionar ninguno", de: "Keine auswählen", fr: "Tout désélectionner", tr: "Seçimleri temizle", tw: "全不選", ko: "모두 선택 해제") } else { t!("Выбрать все", "Select all", ja: "すべて選択", pt: "Selecionar tudo", zh: "全选", es: "Seleccionar todo", de: "Alle auswählen", fr: "Tout sélectionner", tr: "Hepsini seç", tw: "全選", ko: "모두 선택") }, all_box(w), 12.5, 600, if hot(ID_ALL) { TEXT } else { ACCENT }, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             if N_EXTRA > 0 {
                 ui.text(t!("Дополнительно", "Extras", ja: "オプション", pt: "Extras", zh: "附加功能", fr: "Options supplémentaires", tr: "Ekstralar", tw: "附加功能"), [X0, EXTRA_SEC_Y, X1, EXTRA_SEC_Y + 22.0], 12.0, 700, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
@@ -544,14 +570,24 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                     ui.shape(r, 0.0, argb(rgb(44, 44, 44), 255));
                 }
                 ui.shape([r[0], r[3] - hair, r[2], r[3]], 0.0, argb(rgb(48, 48, 48), 255));
-                check(&ui, [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0], SELECTED[i].load(Relaxed), locked(i));
+                let can = !upd || updatable().any(|u| u == i);
+                let on = if upd { PICK[i].load(Relaxed) } else { SELECTED[i].load(Relaxed) };
+                check(&ui, [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0], on, if upd { !can } else { locked(i) });
                 ui.text_in(p.glyph, [X0 + 32.0, mid - 10.0, X0 + 50.0, mid + 10.0], 14.0, 400, tile_color(p.name), DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
                 ui.text(p.name, [NAME_X, r[1], DESC_X - 34.0, r[3]], 13.5, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
                 if let Some((_, gb)) = gear.filter(|&(gi, _)| gi == i) {
                     ui.text_in("\u{E713}", gb, 14.0, 400, if hot(ID_GEAR) { TEXT } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
                 }
                 let installed = INSTALLED[i].load(Relaxed);
-                let status = if to_rm.contains(&i) {
+                let status = if upd {
+                    if PICK[i].load(Relaxed) && can {
+                        Some((t!("Будет обновлён", "Will be updated", ja: "更新されます", pt: "Será atualizado", zh: "将被更新"), ACCENT))
+                    } else if installed {
+                        Some((t!("Не меняется", "Left as it is", ja: "変更なし", pt: "Fica como está", zh: "保持不变"), DIM))
+                    } else {
+                        None
+                    }
+                } else if to_rm.contains(&i) {
                     Some((t!("Будет удалён", "Will be removed", ja: "削除されます", pt: "Será removido", zh: "将被移除", es: "Se quitará", de: "Wird entfernt", fr: "Sera supprimé", tr: "Kaldırılacak", tw: "將會移除"), BAD))
                 } else if to_add.contains(&i) {
                     Some((t!("Будет установлен", "Will be installed", ja: "インストールされます", pt: "Será instalado", zh: "将被安装", es: "Se instalará", de: "Wird installiert", fr: "Sera installé", tr: "Yüklenecek", tw: "將會安裝"), ACCENT))
@@ -576,12 +612,16 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 None => note(&ui, t!("Наведите на компонент, чтобы прочитать, что он меняет.", "Point at a component to read what it changes.", ja: "コンポーネントにポインターを合わせると、何が変わるかが表示されます。", pt: "Aponte para um componente para ler o que ele altera.", zh: "将指针移到组件上，即可查看它会更改什么。", es: "Pasa el puntero por un componente para leer qué cambia.", de: "Zeigen Sie auf eine Komponente, um zu lesen, was sie ändert.", fr: "Survolez un composant pour voir les modifications qu’il apporte.", tr: "Neyi değiştirdiğini görmek için bileşenin üzerine gel.", tw: "將游標移至元件上方，即可檢視其變更內容。")),
             }
             button(&ui, back_box(), t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "上一步", es: "Atrás", de: "Zurück", fr: "Retour", tr: "Geri", tw: "上一步", ko: "뒤로"), 1, hot(ID_BACK));
-            let (label, kind) = match (to_rm.len(), to_add.len()) {
+            let n_pick = picked().len();
+            let (label, kind) = if upd {
+                if n_pick == 0 { (t!("Ничего не выбрано", "Nothing selected", ja: "未選択", pt: "Nada selecionado", zh: "未选择").to_string(), 3) } else { (tf!("Обновить ({n_pick})", "Update ({n_pick})", ja: "更新 ({n_pick})", pt: "Atualizar ({n_pick})", zh: "更新（{n_pick}）"), 0) }
+            } else { match (to_rm.len(), to_add.len()) {
                 (0, 0) if n_inst == 0 => (t!("Ничего не выбрано", "Nothing selected", ja: "未選択", pt: "Nada selecionado", zh: "未选择", es: "No hay nada seleccionado", de: "Nichts ausgewählt", fr: "Aucun composant sélectionné", tr: "Hiçbir şey seçilmedi", tw: "未選取任何項目").to_string(), 3),
                 (0, 0) => (t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", de: "Aktualisieren", fr: "Mettre à jour", tr: "Güncelle", tw: "更新", ko: "업데이트").to_string(), 0),
                 (0, a) => (tf!("Установить ({a})", "Install ({a})", ja: "インストール ({a})", pt: "Instalar ({a})", zh: "安装（{a}）", es: "Instalar ({a})", de: "Installieren ({a})", fr: "Installer ({a})", tr: "Yükle ({a})", tw: "安裝（{a}）"), 0),
                 (r, 0) => (tf!("Удалить ({r})", "Remove ({r})", ja: "削除 ({r})", pt: "Remover ({r})", zh: "移除（{r}）", es: "Quitar ({r})", de: "Entfernen ({r})", fr: "Supprimer ({r})", tr: "Kaldır ({r})", tw: "移除（{r}）"), 2),
                 (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}"), 0),
+            }
             };
             button(&ui, primary_box(), &label, kind, hot(ID_MAIN) && kind != 3);
         }
@@ -728,6 +768,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
 pub(crate) enum Act {
     InstallAll,
     Rollback,
+    UpdatePicked,
 }
 pub(crate) struct Dialog {
     title: String,
@@ -786,13 +827,17 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
             if inside(all_box(w)) {
                 return Some(ID_ALL);
             }
+            if updatable().next().is_some() && inside(upd_mode_box()) {
+                return Some(ID_UPD_MODE);
+            }
             if let Some(i) = rows().enumerate().find_map(|(k, i)| inside(row_box(k, w)).then_some(i)) {
                 return Some(ID_CHECK + i);
             }
             if inside(back_box()) {
                 return Some(ID_BACK);
             }
-            (inside(primary_box()) && !(diff() == (vec![], vec![]) && !n_inst)).then_some(ID_MAIN)
+            let off = if UPD_ONLY.get() { picked().is_empty() } else { diff() == (vec![], vec![]) && !n_inst };
+            (inside(primary_box()) && !off).then_some(ID_MAIN)
         }
         3 => {
             if inside(back_box()) {
@@ -912,6 +957,10 @@ pub(crate) unsafe fn close_dialog(hwnd: HWND, run: bool) {
             let h = hwnd as isize;
             start(hwnd, STARTING, move || apply(h))
         }
+        Act::UpdatePicked => {
+            let (h, steps) = (hwnd as isize, picked().into_iter().map(|i| (i, true)).collect());
+            start(hwnd, STARTING, move || apply_steps(h, steps, true))
+        }
     }
 }
 
@@ -1000,6 +1049,32 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             SETTINGS.set(PLUGINS.iter().position(|p| p.settings));
             HOVER.set(None);
             repaint();
+        }
+        (1, ID_UPD_MODE) => {
+            UPD_ONLY.set(!UPD_ONLY.get());
+            repaint();
+        }
+        (1, ID_ALL) if UPD_ONLY.get() => {
+            let on = picked().len() < updatable().count();
+            updatable().for_each(|i| PICK[i].store(on, Relaxed));
+            repaint();
+        }
+        (1, i) if i >= ID_CHECK && UPD_ONLY.get() => {
+            let i = i - ID_CHECK;
+            if updatable().any(|u| u == i) {
+                PICK[i].fetch_xor(true, Relaxed);
+            }
+            repaint();
+        }
+        (1, ID_MAIN) if UPD_ONLY.get() => {
+            let names: Vec<&str> = picked().iter().map(|&i| PLUGINS[i].name).collect();
+            ask(hwnd, Dialog {
+                title: t!("Обновить выбранные?", "Update the selected?", ja: "選択したものを更新しますか?", pt: "Atualizar os selecionados?", zh: "更新所选项目？").into(),
+                text: tf!("Будут обновлены из этой версии установщика: {}. Остальные компоненты не трогаются, настройки сохраняются.", "Updated from this installer: {}. The other components are left alone, settings are kept.", ja: "このインストーラーから更新: {}。他のコンポーネントは変更されず、設定は保持されます。", pt: "Atualizados a partir deste instalador: {}. Os outros componentes ficam como estão, as configurações são mantidas.", zh: "将用此安装程序更新：{}。其他组件保持不变，设置会保留。", names.join(", ")),
+                ok: t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新").into(),
+                danger: false,
+                act: Act::UpdatePicked,
+            })
         }
         (1, ID_ALL) => {
             let on = chosen().filter(|&i| PLUGINS[i].bulk).count() < N_READY;
@@ -1134,7 +1209,7 @@ unsafe fn paint_lang_list(h: HWND) {
         SelectObject(dc, f);
     }
     DeleteObject(font);
-    EndPaint(h, &mut ps);
+    EndPaint(h, &ps);
 }
 
 unsafe extern "system" fn lang_list_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {

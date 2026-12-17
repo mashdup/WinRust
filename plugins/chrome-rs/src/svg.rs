@@ -14,7 +14,7 @@ pub fn render(svg: &str) -> Option<Img> {
     let mut pm = tiny_skia::Pixmap::new(w, h)?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(k, k), &mut pm.as_mut());
     let mut px = pm.take();
-    for p in px.chunks_exact_mut(4) {
+    for p in px.as_chunks_mut::<4>().0 {
         let a = p[3] as u32;
         if a > 0 && a < 255 { for c in &mut p[..3] { *c = ((*c as u32 * 255 / a).min(255)) as u8; } }
     }
@@ -74,7 +74,7 @@ fn walk(dom: &Dom, id: usize, f: &mut dyn FnMut(usize)) {
 fn write(dom: &Dom, id: usize, root: bool, out: &mut String) {
     let n = &dom.nodes[id];
     if n.tag == crate::dom::COMMENT { return; }
-    if n.tag.is_empty() { out.push_str(&esc(&n.text).replace('"', "\"")); return; }
+    if n.tag.is_empty() { out.push_str(&esc(&n.text)); return; }
     let tag = restore(&n.tag, CAMEL_TAGS);
     out.push('<');
     out.push_str(tag);

@@ -42,6 +42,11 @@ fn sel() -> Option<RECT> {
     ST.with_borrow(|s| s.as_ref().and_then(|s| s.from.map(|f| rect(f, s.to))))
 }
 
+/// The dimmed screen is up and a region is being picked.
+pub fn running() -> bool {
+    BUSY.load(Relaxed)
+}
+
 pub fn start() {
     if BUSY.swap(true, Relaxed) {
         return;

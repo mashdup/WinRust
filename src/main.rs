@@ -11,6 +11,7 @@ use winrust_common as i18n;
 mod cli;
 mod install;
 mod selection;
+mod task;
 mod ui;
 mod update;
 use {cli::*, install::*, selection::*, ui::*, update::*};

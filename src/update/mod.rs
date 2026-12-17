@@ -8,7 +8,7 @@
 use crate::*;
 mod manifest;
 mod swap;
-use manifest::{sha256_hex, verify, ver};
+use manifest::{VersionAction, sha256_hex, ver, version_action, verify};
 use swap::swap_all;
 
 /// The owner's ed25519 public key (`winrust-sign keygen`). The private half never enters the repository.
@@ -164,18 +164,17 @@ fn check(work: &Path) -> Result<String, String> {
     // overwrite a local build of the same version.
     let new_v = ver(&m.version).ok_or("manifest version is not like v1.2.3")?;
     let vfile = home().join("version.txt");
-    let mut installed = fs::read_to_string(&vfile).ok().and_then(|s| ver(s.trim()));
+    let recorded = fs::read_to_string(&vfile).ok().and_then(|s| ver(s.trim()));
     let running = env::current_exe().ok().and_then(|p| p.canonicalize().ok()).zip(self_exe().canonicalize().ok());
-    if running.is_some_and(|(running, own)| running == own) {
-        installed = installed.max(ver(current())); // a fresh install can check before there is a version file
-    }
-    if let Some(cur) = installed {
-        if new_v < cur {
+    let running_own = running.is_some_and(|(running, own)| running == own).then(|| ver(current())).flatten();
+    match version_action(&new_v, recorded.as_deref(), running_own.as_deref()) {
+        VersionAction::Rollback => {
             return Err(tf!("{}: релиз старше установленного, отказ", "{}: older than the installed release, refused", ja: "{}: インストール済みのリリースより古いため拒否しました", pt: "{}: mais antiga que a versão instalada, recusada", zh: "{}：比已安装的版本旧，已拒绝", es: "{}: es anterior a la versión instalada, rechazada", de: "{}: Version älter als die installierte, abgelehnt", fr: "{} : version antérieure à celle installée, mise à jour refusée", tr: "{}: kurulu sürümden eski; reddedildi", tw: "{}：版本舊於目前已安裝的發行版本，已拒絕", m.version));
         }
-        if new_v == cur {
+        VersionAction::UpToDate => {
             return Ok(tf!("{}: всё актуально", "{}: up to date", ja: "{}: 最新です", pt: "{}: atualizado", zh: "{}：已是最新", es: "{}: al día", de: "{}: auf dem neuesten Stand", fr: "{} : à jour", tr: "{}: güncel", tw: "{}：已是最新版本", m.version));
         }
+        VersionAction::Proceed => {}
     }
     let (mut done, mut errs) = (vec![], vec![]);
     for (sha, name) in &m.files {
@@ -206,7 +205,7 @@ pub(crate) fn updater_sync() {
     if PLUGINS.iter().any(|p| (p.installed)()) {
         soft(t!("автообновление не включено", "automatic updates were not enabled", ja: "自動更新は有効になりませんでした", pt: "as atualizações automáticas não foram ativadas", zh: "未启用自动更新", es: "no se activaron las actualizaciones automáticas", de: "automatische Updates wurden nicht aktiviert", fr: "les mises à jour automatiques n’étaient pas activées", tr: "otomatik güncellemeler etkinleştirilmedi", tw: "未啟用自動更新"), enable());
     } else {
-        let _ = run("schtasks", &["/delete", "/tn", TASK, "/f"]);
+        let _ = crate::task::delete(TASK);
         let _ = run("reg", &["delete", ARP, "/f"]);
         let _ = fs::remove_dir_all(home()); // fails harmlessly if this very copy is running
     }
@@ -226,7 +225,7 @@ pub(crate) fn set_autoupdate(on: bool) -> Result<String, String> {
         log(&format!("autoupdate: {msg}"));
         Ok(msg)
     } else {
-        let _ = run("schtasks", &["/change", "/tn", TASK, "/disable"]);
+        let _ = crate::task::set_enabled(TASK, false);
         let msg = t!("автообновление отключено", "automatic updates disabled", ja: "自動更新を無効にしました", pt: "atualizações automáticas desativadas", zh: "已禁用自动更新").to_string();
         log(&format!("autoupdate: {msg}"));
         Ok(msg)
@@ -247,16 +246,9 @@ fn enable() -> Result<(), String> {
         soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”", es: "no hay entrada en Aplicaciones instaladas", de: "kein Eintrag unter „Installierte Apps“", fr: "aucune entrée dans les applications installées", tr: "Yüklü uygulamalar listesinde kayıt yok", tw: "「已安裝的應用程式」中沒有項目"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
     }
     if !autoupdate_enabled() {
-        let _ = run("schtasks", &["/change", "/tn", TASK, "/disable"]);
+        let _ = crate::task::set_enabled(TASK, false);
         return Ok(());
     }
     // SYSTEM: writes Program Files without asking. At boot (after 5 min: the network is up) and daily at a random time.
-    let task = format!(
-        "$a=New-ScheduledTaskAction -Execute '{}' -Argument autoupdate; \
-         $t=@((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -Daily -At 12:00 -RandomDelay (New-TimeSpan -Hours 4))); $t[0].Delay='PT5M'; \
-         Register-ScheduledTask -TaskName {TASK} -Force -Action $a -Trigger $t -Principal (New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest) \
-         -Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable -RunOnlyIfNetworkAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 30)) | Out-Null",
-        self_exe().display()
-    );
-    run("powershell", &["-NoProfile", "-Command", &task])
+    crate::task::Task { name: TASK, exe: &self_exe(), args: "autoupdate", user: None, highest: true, when: crate::task::When::BootAndDaily }.register()
 }

@@ -104,3 +104,21 @@ pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
     let ok = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, file.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
     if ok != 0 { Ok(()) } else { Err(()) }
 }
+
+/// Windows' folder dialog. None when cancelled or what was picked is not a folder on disk.
+pub fn pick_folder(owner: HWND) -> Option<String> {
+    use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
+    let mut info: BROWSEINFOW = unsafe { std::mem::zeroed() };
+    info.hwndOwner = owner;
+    info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    let mut path = [0u16; 260];
+    unsafe {
+        let item = SHBrowseForFolderW(&info);
+        if item.is_null() {
+            return None;
+        }
+        let ok = SHGetPathFromIDListW(item, path.as_mut_ptr()) != 0;
+        windows_sys::Win32::System::Com::CoTaskMemFree(item as _);
+        ok.then(|| String::from_utf16_lossy(&path[..path.iter().position(|&c| c == 0).unwrap_or(0)]))
+    }
+}

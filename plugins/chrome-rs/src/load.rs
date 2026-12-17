@@ -60,7 +60,7 @@ fn record(method: &str, url: &str, r: &Resp) {
 
 /// In-memory HTTP cache for GET responses that arrived without redirects: fresh by `max-age`/`Expires`, otherwise revalidated with ETag / Last-Modified.
 /// shortcut: memory only (64 MB cap, wiped when full), no `Vary`, no heuristic freshness; persist to disk if cold starts matter.
-struct Cached { resp: Resp, fresh_until: std::time::Instant, etag: Option<String>, modified: Option<String>, size: usize }
+struct Cached { resp: Resp, fresh_until: std::time::Instant, etag: Option<String>, modified: Option<String> }
 static CACHE: std::sync::LazyLock<std::sync::Mutex<(HashMap<String, Cached>, usize)>> = std::sync::LazyLock::new(Default::default);
 const CACHE_CAP: usize = 64 << 20;
 
@@ -78,7 +78,7 @@ fn cache_store(url: &str, r: &Resp, cc: &str, etag: Option<String>, modified: Op
     let Ok(mut c) = CACHE.lock() else { return };
     if c.1 + size > CACHE_CAP { c.0.clear(); c.1 = 0; }
     c.1 += size;
-    c.0.insert(url.to_string(), Cached { resp: r.clone(), fresh_until: std::time::Instant::now() + Duration::from_secs(age), etag, modified, size });
+    c.0.insert(url.to_string(), Cached { resp: r.clone(), fresh_until: std::time::Instant::now() + Duration::from_secs(age), etag, modified });
 }
 
 fn agent(secs: u64) -> ureq::Agent {
@@ -432,7 +432,7 @@ fn img_url(dom: &Dom, i: usize) -> Option<String> {
     if parent != 0 && dom.nodes[parent].tag == "picture" {
         for &k in &dom.nodes[parent].kids {
             if k == i { break; }
-            if dom.nodes[k].tag != "source" || !usable(dom.attr(k, "type").unwrap_or_default()) || !dom.attr(k, "media").is_none_or(|m| media_matches(&m)) { continue; }
+            if dom.nodes[k].tag != "source" || !usable(dom.attr(k, "type").unwrap_or_default()) || !dom.attr(k, "media").is_none_or(media_matches) { continue; }
             if let Some(u) = dom.attr(k, "srcset").or_else(|| dom.attr(k, "data-srcset")).and_then(pick_srcset) { return Some(u); }
         }
     }
@@ -621,7 +621,7 @@ mod tests {
                 let (resp_head, resp_body) = if first.contains("/login") {
                     ("HTTP/1.1 302 Found\r\nLocation: /home\r\nSet-Cookie: sid=abc; Path=/; HttpOnly".to_string(), String::new())
                 } else if first.contains("/home") {
-                    ("HTTP/1.1 200 OK\r\nContent-Type: text/html".to_string(), if head.to_ascii_lowercase().contains("cookie: sid=abc") { "welcome".into() } else { "anon".into() })
+                    ("HTTP/1.1 200 OK\r\nContent-Type: text/html".to_string(), if head.to_ascii_lowercase().lines().any(|l| l.starts_with("cookie:") && l.contains("sid=abc")) { "welcome".into() } else { "anon".into() })
                 } else {
                     let ct = head.to_ascii_lowercase().lines().find_map(|l| l.strip_prefix("content-type: ").map(String::from)).unwrap_or_default();
                     ("HTTP/1.1 200 OK\r\nContent-Type: text/plain".to_string(), format!("{} {} {}", first.split(' ').next().unwrap_or(""), ct, body))

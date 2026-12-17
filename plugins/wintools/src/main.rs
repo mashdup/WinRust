@@ -8,6 +8,7 @@ mod draw;
 mod disks;
 mod events;
 mod gui;
+mod look_order;
 mod notepad;
 mod notify;
 mod player;

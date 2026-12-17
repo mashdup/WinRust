@@ -24,28 +24,6 @@ pub(crate) struct Session {
 
 static SESSION: OnceLock<Result<Session, String>> = OnceLock::new();
 
-/// Base64 of UTF-16LE, as `powershell -EncodedCommand` takes it.
-fn b64(bytes: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        s.push(T[(n >> 18) as usize & 63] as char);
-        s.push(T[(n >> 12) as usize & 63] as char);
-        s.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
-        s.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
-    }
-    s
-}
-
-/// Runs a PowerShell script and returns its stdout. Scripts with double quotes in them (`-Filter "Name='…'"`) do not
-/// survive the quoting a Rust `Command` puts around an argument, so `-Command <script>` is not an option for them;
-/// `-EncodedCommand` takes Base64 of the UTF-16LE script and never re-quotes anything.
-fn ps(script: &str) -> Result<String, String> {
-    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    out("powershell", &["-NoProfile", "-NonInteractive", "-EncodedCommand", &b64(&utf16)])
-}
-
 /// "S-1-5-21-…" of a SID.
 fn sid_text(sid: *mut core::ffi::c_void) -> String {
     let p = sid as *const u8;
@@ -136,7 +114,7 @@ fn shell_sid(session: u32) -> Option<String> {
     const NAMES: [&str; 4] = ["explorer.exe", "topbar.exe", "rust-explorer.exe", "rs-shell.exe"];
     let mut best: Option<(usize, bool, String)> = None; // (rank of the name, same session, SID)
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS as u32, 0);
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
             return None;
         }
@@ -201,20 +179,22 @@ pub(crate) fn init_soft() {
     }
 }
 
-/// PowerShell: `$u` = the account scheduled tasks are registered for.
-pub(crate) fn task_user() -> String {
-    match env::var(i18n::reg::SID_ENV).ok().filter(|s| i18n::reg::valid_sid(s)) {
-        Some(sid) => format!("$u=(New-Object Security.Principal.SecurityIdentifier '{sid}').Translate([Security.Principal.NTAccount]).Value;"),
-        None => "$u=[Security.Principal.WindowsIdentity]::GetCurrent().Name;".into(),
-    }
+/// The SID scheduled tasks are registered for: the desktop user's (WINRUST_SID), else this process's own.
+pub(crate) fn task_sid() -> String {
+    env::var(i18n::reg::SID_ENV).ok().filter(|s| i18n::reg::valid_sid(s)).or_else(|| process_sid(std::process::id())).unwrap_or_default()
 }
 
 /// PowerShell: `$p` = this shell's CurrentUserCurrentHost profile of the target user (Documents may be redirected: the
 /// User Shell Folders value of that user's hive says where).
 /// Logon task (Limited) for the signed-in user: unlike a HKCU Run value it cannot land in an MSIX package's private registry copy.
 pub(crate) fn logon_task(name: &str, exe: &Path) -> bool {
-    let task = format!("{} Register-ScheduledTask -TaskName {name} -Force -Action (New-ScheduledTaskAction -Execute '{}') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4) | Out-Null", task_user(), exe.display());
-    ps(&task).is_ok()
+    user_task(name, exe, "", false, crate::task::When::Logon).is_ok()
+}
+
+/// A task for the desktop user (their interactive token).
+pub(crate) fn user_task(name: &str, exe: &Path, args: &str, highest: bool, when: crate::task::When) -> Result<(), String> {
+    let sid = task_sid();
+    crate::task::Task { name, exe, args, user: Some(&sid), highest, when }.register()
 }
 
 pub(crate) fn profile_path() -> String {

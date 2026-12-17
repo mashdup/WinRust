@@ -33,7 +33,7 @@ pub fn answers(q: &str, mods: &[Mod], procs: impl FnOnce() -> Vec<(u32, String)>
     }
     if let Some(name) = ql.strip_prefix("kill ").map(str::trim).filter(|n| !n.is_empty()) {
         let mut p: Vec<(u32, String)> = procs().into_iter().filter(|(pid, n)| *pid > 4 && n.to_lowercase().contains(name)).collect();
-        p.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        p.sort_by_key(|a| a.1.to_lowercase());
         for (pid, n) in p.into_iter().take(6) {
             v.push(row(&tf!("Завершить {n}", "End {n}", ja: "{n} を終了", pt: "Encerrar {n}", zh: "结束 {n}", es: "Finalizar {n}", de: "{n} beenden", fr: "Fin {n}", tr: "{n} işlemini sonlandır", tw: "結束 {n}"), &format!("PID {pid}"), "\u{E711}", &format!("kill:{pid}")));
         }

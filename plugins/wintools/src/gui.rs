@@ -84,7 +84,8 @@ pub fn window(class: &str, title: &str, width: i32, height: i32, proc: Proc, sty
             ..std::mem::zeroed()
         };
         RegisterClassW(&wc);
-        let h = CreateWindowExW(ex, class.as_ptr(), w(title).as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, px(width), px(height), null_mut(), null_mut(), wc.hInstance, null());
+        let p = winrust_common::place::centered(px(width), px(height));
+        let h = CreateWindowExW(ex, class.as_ptr(), w(title).as_ptr(), style, p.x, p.y, p.w, p.h, null_mut(), null_mut(), wc.hInstance, null());
         assert!(!h.is_null(), "window was not created");
         h
     }
@@ -210,7 +211,7 @@ pub fn node(h: HWND, parent: HTREEITEM, label: &str, param: isize, has_children:
 }
 
 pub fn tree_next(h: HWND, rel: u32, item: HTREEITEM) -> HTREEITEM {
-    send(h, TVM_GETNEXTITEM, rel as usize, item as isize) as HTREEITEM
+    send(h, TVM_GETNEXTITEM, rel as usize, item) as HTREEITEM
 }
 
 pub fn tree_param(h: HWND, item: HTREEITEM) -> Option<isize> {
@@ -221,7 +222,7 @@ pub fn tree_param(h: HWND, item: HTREEITEM) -> Option<isize> {
 }
 
 pub fn expand(h: HWND, item: HTREEITEM) {
-    send(h, TVM_EXPAND, TVE_EXPAND as usize, item as isize);
+    send(h, TVM_EXPAND, TVE_EXPAND as usize, item);
 }
 
 // ---- dialogs ----

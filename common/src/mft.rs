@@ -42,11 +42,12 @@ pub fn data_runs(b: &[u8]) -> Option<Vec<(u64, u64)>> {
     while let Some(&h) = b.get(p) {
         if h == 0 { break; }
         let (ln, on) = ((h & 15) as usize, (h >> 4) as usize);
+        if ln > 8 || on > 8 { return None; } // a damaged run list: the fields are at most 8 bytes
         let clusters = rd(b, p + 1, ln)?;
         let off = rd(b, p + 1 + ln, on)?;
         let shift = 64 - 8 * on as u32;
         let delta = if on == 0 { 0 } else { ((off << shift) as i64) >> shift };
-        lcn += delta;
+        lcn = lcn.checked_add(delta)?;
         runs.push((if on == 0 { 0 } else { lcn as u64 }, clusters));
         p += 1 + ln + on;
     }

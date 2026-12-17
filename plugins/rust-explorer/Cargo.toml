@@ -19,3 +19,6 @@ embed-resource = "3"
 zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
 # the tests make a real .7z to unpack (the exe itself only unpacks)
 sevenz-rust2 = { version = "0.25.0", default-features = false, features = ["util", "compress"] }
+
+[lints]
+workspace = true

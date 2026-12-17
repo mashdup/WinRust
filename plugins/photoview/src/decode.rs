@@ -58,7 +58,7 @@ pub fn decode(path: &str, bg: [u8; 3]) -> Result<Img> {
         src.GetSize(&mut w, &mut h)?;
         let mut bgra = vec![0u8; w as usize * h as usize * 4];
         src.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
-        for p in bgra.chunks_exact_mut(4) {
+        for p in bgra.as_chunks_mut::<4>().0 {
             let inv = 255 - p[3] as u32; // premultiplied: result = colour + bg * (1 - alpha)
             for c in 0..3 {
                 p[c] = (p[c] as u32 + bg[c] as u32 * inv / 255).min(255) as u8;
@@ -154,7 +154,7 @@ mod tests {
         let img = Img { w: 64, h: 48, bgra: [40u8, 120, 200, 255].repeat(64 * 48) };
         let out = scaled(&img, 16, 12).expect("WIC scaler");
         assert_eq!(out.len(), 16 * 12 * 4);
-        assert!(out.chunks_exact(4).all(|p| p.iter().zip([40u8, 120, 200, 255]).all(|(&a, b)| a.abs_diff(b) <= 1)), "a flat colour stays flat");
+        assert!(out.as_chunks::<4>().0.iter().all(|p| p.iter().zip([40u8, 120, 200, 255]).all(|(&a, b)| a.abs_diff(b) <= 1)), "a flat colour stays flat");
     }
 
     #[test]

@@ -1181,8 +1181,8 @@ fn gfx_hit_caret(f: &mut Fonts, fl: &Field, sc: f32, w: f32, h: f32, rel_x: f32,
     let cur = cur.min(chars.len());
     let nearest = |f: &mut Fonts, s: usize, e: usize, x: f32| -> usize {
         let mut acc = 0.0;
-        for i in s..e {
-            let cw = f.width(&chars[i].to_string(), fs);
+        for (i, c) in chars.iter().enumerate().take(e).skip(s) {
+            let cw = f.width(&c.to_string(), fs);
             if x < acc + cw / 2.0 { return i; }
             acc += cw;
         }

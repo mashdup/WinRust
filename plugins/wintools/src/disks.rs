@@ -136,7 +136,7 @@ fn load() {
                     continue;
                 }
                 let v = volumes.iter().position(|v| v.disk == Some((n, p.StartingOffset))).map(|i| volumes.remove(i));
-                let (mount, label, fs, free) = v.as_ref().map(&volume_cells).unwrap_or_default();
+                let (mount, label, fs, free) = v.as_ref().map(volume_cells).unwrap_or_default();
                 add([&format!("    {} {}", t!("Раздел", "Partition"), p.PartitionNumber), &mount, &label, &fs, &size_text(p.PartitionLength as u64), &free], v);
                 at += 1;
             }
@@ -289,7 +289,7 @@ fn delete(h: HWND) {
 /// "12,5" GB -> bytes.
 pub fn gigabytes(s: &str) -> Option<u64> {
     let v: f64 = s.trim().replace(',', ".").parse().ok()?;
-    (v >= 0.01 && v < 1e7).then(|| (v * (1u64 << 30) as f64) as u64)
+    (0.01..1e7).contains(&v).then_some((v * (1u64 << 30) as f64) as u64)
 }
 
 fn resize(h: HWND) {

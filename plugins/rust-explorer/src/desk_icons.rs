@@ -87,7 +87,7 @@ unsafe fn build_scaled(idx: i32, px: i32) -> Option<(Box<[u32]>, *mut GpBitmap)>
     if hi.is_null() {
         let mut fi: SHFILEINFOW = std::mem::zeroed();
         let src = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_LARGEICON);
-        hi = ImageList_GetIcon(src as _, idx, ILD_NORMAL as u32);
+        hi = ImageList_GetIcon(src as _, idx, ILD_NORMAL);
     }
     if hi.is_null() { return None; }
     let mut ext = extract_hicon(hi);

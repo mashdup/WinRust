@@ -15,13 +15,11 @@ jobs:
           workspaces: |
             .
             plugins/rust-search
+            plugins/chrome-rs
       - name: Build all (plugins, payload, installer)
         run: powershell -ExecutionPolicy Bypass -File scripts\build-all.ps1
-      - name: Test workspace
-        run: cargo test --workspace
-      - name: Test rust-search
-        run: cargo test
-        working-directory: plugins/rust-search
+      - name: Clippy and tests
+        run: powershell -ExecutionPolicy Bypass -File scripts\check.ps1
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'
         with:

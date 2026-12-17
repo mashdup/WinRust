@@ -1,0 +1,2 @@
+# The code is hand-formatted: cargo fmt would rewrite ~150 files and break every open PR.
+disable_all_formatting = true

@@ -3,7 +3,8 @@
 // Left/Right, Space, Backspace, PgUp/PgDn: previous / next    Home/End: first / last    wheel: zoom    drag: pan
 // double click, F: fit <-> 100%    1: 100%    R / Shift+R: turn right / left    Del: to the Recycle Bin    Esc: close
 // shortcuts: files sorted by plain case-insensitive name (no "2 before 10" ordering), only the shown picture is decoded
-// (no preloading of neighbours). Shown smaller than it is, the picture is scaled by WIC's high-quality filter, once per size.
+// (no preloading of neighbours). Shown smaller than it is, the picture is scaled by WIC's high-quality filter, once per picture and size.
+mod cache;
 mod decode;
 use std::{
     cell::RefCell,
@@ -40,7 +41,8 @@ struct App {
     drag: Option<(i32, i32)>,
     font: isize,
     dpi: i32,
-    small: Option<(i32, i32, Vec<u8>)>, // the picture scaled down to the size it is shown at, kept until that changes
+    small: cache::Scaled, // the picture scaled down to the size it is shown at, kept while it is still that picture there
+    img_gen: u32, // bumped whenever `img` is replaced: the scaled copy is of the old pixels even at the same size (#510)
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
 
@@ -67,7 +69,7 @@ fn open(hwnd: HWND, path: &Path) {
 fn load(hwnd: HWND) {
     let Some(path) = APP.with_borrow_mut(|a| {
         (a.zoom, a.off) = (None, (0.0, 0.0));
-        a.small = None;
+        a.small.clear();
         a.note = "...".into();
         a.files.get(a.idx).cloned()
     }) else {
@@ -134,13 +136,15 @@ unsafe fn paint(hwnd: HWND) {
             if let Some((z, x, y)) = view(a, cw as f64, ch as f64) {
                 let (iw, ih) = a.img.as_ref().map_or((1, 1), |i| (i.w, i.h));
                 let (dw, dh) = ((iw as f64 * z).round() as i32, (ih as f64 * z).round() as i32);
-                // smaller than it is: the high-quality copy for this size (made once), drawn 1:1
-                if z < 1.0 && dw > 0 && dh > 0 && a.small.as_ref().is_none_or(|s| (s.0, s.1) != (dw, dh)) {
-                    a.small = a.img.as_ref().and_then(|i| decode::scaled(i, dw, dh)).map(|p| (dw, dh, p));
+                // smaller than it is: the high-quality copy for this picture at this size (made once), drawn 1:1
+                if z < 1.0 && dw > 0 && dh > 0 && a.small.get(a.img_gen, dw, dh).is_none() {
+                    if let Some(p) = a.img.as_ref().and_then(|i| decode::scaled(i, dw, dh)) {
+                        a.small.set(a.img_gen, dw, dh, p);
+                    }
                 }
                 let Some(i) = a.img.as_ref() else { return };
-                let (sw, sh, px) = match &a.small {
-                    Some((w, h, p)) if z < 1.0 && (*w, *h) == (dw, dh) => (*w, *h, p.as_slice()),
+                let (sw, sh, px) = match a.small.get(a.img_gen, dw, dh) {
+                    Some(p) if z < 1.0 => (dw, dh, p),
                     _ => (i.w, i.h, i.bgra.as_slice()),
                 };
                 let mut bi: BITMAPINFO = std::mem::zeroed();
@@ -219,7 +223,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let (g, r) = *Box::from_raw(lp as *mut (u32, Result<decode::Img, String>));
                 if g == GEN.load(Relaxed) {
                     APP.with_borrow_mut(|a| match r {
-                        Ok(i) => (a.img, a.note) = (Some(i), String::new()),
+                        Ok(i) => {
+                            a.img_gen = a.img_gen.wrapping_add(1); // new pixels: the scaled copy is stale even at the same size (#510)
+                            (a.img, a.note) = (Some(i), String::new())
+                        }
                         Err(e) => (a.img, a.note) = (None, winrust_common::tf!("Не удалось открыть это изображение: {}", "Cannot open this picture: {}", ja: "この画像を開けません: {}", pt: "Não foi possível abrir esta imagem: {}", zh: "无法打开这张图片：{}", es: "No se puede abrir esta imagen: {}", de: "Dieses Bild kann nicht geöffnet werden: {}", fr: "Impossible d’ouvrir cette image : {}", tr: "Bu resim açılamadı: {}", tw: "無法開啟此圖片：{}", e)),
                     });
                     InvalidateRect(hwnd, null(), 0);
@@ -290,7 +297,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         APP.with_borrow_mut(|a| {
                             if let Some(i) = a.img.as_ref() {
                                 a.img = Some(decode::turned(i, cw));
-                                (a.zoom, a.off, a.small) = (None, (0.0, 0.0), None);
+                                a.img_gen = a.img_gen.wrapping_add(1);
+                                (a.zoom, a.off) = (None, (0.0, 0.0));
+                                a.small.clear();
                             }
                         });
                         InvalidateRect(hwnd, null(), 0);
@@ -321,7 +330,11 @@ fn main() {
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustPhoto"));
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
+        let p = winrust_common::place::centered(1280, 800);
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        // the window is dark inside: the title bar too (DWMWA_USE_IMMERSIVE_DARK_MODE)
+        let dark = 1i32;
+        windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, 20, &dark as *const i32 as _, 4);
         if let Some(p) = std::env::args_os().nth(1) {
             open(hwnd, Path::new(&p));
         }

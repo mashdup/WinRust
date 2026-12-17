@@ -165,6 +165,11 @@ pub fn group_key(name: &str) -> String {
 }
 
 impl Data {
+    /// Rule counters are indexed by rule position; edits must invalidate them.
+    pub fn reset_rule_timers(&mut self) {
+        self.rule_cnt.clear();
+    }
+
     pub fn new(cfg: store::Settings) -> Data {
         let is_admin = sys::is_admin();
         let mut d = Data::new_inner(cfg, is_admin);
@@ -455,16 +460,48 @@ impl Data {
         }
 
         // ---- правила ----
+        let notes = self.apply_rules(step);
+        self.rule_cnt.retain(|(_, pid), _| cur.contains_key(pid));
+
+        // ---- история: одна запись в минуту ----
+        if !first {
+            let io = ((self.sample.disk_read + self.sample.disk_write) / 1024.0) as f32;
+            let top = if self.acc.n + step >= 60 { self.top_consumer() } else { String::new() };
+            let a = &mut self.acc;
+            let w = step as f32; // weighted by the seconds the sample covers: the averages stay per second
+            (a.n, a.cpu, a.mem, a.disk, a.net) = (a.n + step, a.cpu + self.cpu_total * w, a.mem + self.mem_pct * w, a.disk + io * w, a.net + ((rx + tx) / 1024.0) as f32 * w);
+            if a.n >= 60 {
+                let n = a.n as f32;
+                store::append_history(&format!("{};{:.0};{:.0};{:.0};{:.0};{}", timestamp(), a.cpu / n, a.mem / n, a.disk / n, a.net / n, top));
+                self.acc = HistAcc::default();
+            }
+        }
+        notes
+    }
+
+    fn apply_rules(&mut self, step: u32) -> Vec<String> {
         let mut notes: Vec<String> = vec![];
         for ri in 0..self.rules.len() {
             let rule = self.rules[ri].clone();
-            for p in self.procs.iter().filter(|p| rule.proc == "*" || p.name.to_lowercase() == rule.proc) {
+            for p in self.procs.iter().filter(|p| rule.matches(&p.name)) {
+                if let RuleAct::Priority(class) = rule.act {
+                    if !CRITICAL.contains(&p.name.to_lowercase().as_str()) && sys::ensure_priority(p.pid, &p.name, class) {
+                        self.rules[ri].hits += 1;
+                    }
+                    continue;
+                }
+                // An explicit priority takes precedence over the CPU-threshold lowering rule.
+                if rule.act == RuleAct::Lower && self.rules.iter().any(|r| matches!(r.act, RuleAct::Priority(_)) && r.matches(&p.name)) {
+                    self.rule_cnt.remove(&(ri, p.pid));
+                    continue;
+                }
                 if p.cpu > rule.cpu && !CRITICAL.contains(&p.name.to_lowercase().as_str()) {
                     let c = self.rule_cnt.entry((ri, p.pid)).or_insert(0);
                     *c += step;
                     if *c >= rule.secs {
                         *c = 0;
                         match rule.act {
+                            RuleAct::Priority(_) => unreachable!(),
                             RuleAct::Lower => {
                                 if sys::priority_name(p.pid) != sys::PRIORITIES[1].0 && sys::set_priority(p.pid, sys::PRIORITIES[1].1) {
                                     notes.push(tf!("Правило: «{}» (PID {}) грузил ЦП > {:.0}% — приоритет понижен", "Rule: '{}' (PID {}) used CPU > {:.0}% - priority lowered", ja: "ルール: '{}' (PID {}) が CPU {:.0}% 超を使用 - 優先度を下げました", pt: "Regra: '{}' (PID {}) usou CPU > {:.0}% - prioridade reduzida", zh: "规则：「{}」（PID {}）CPU 占用超过 {:.0}%——已降低优先级", es: "Regla: «{}» (PID {}) usó CPU > {:.0}%; prioridad reducida", de: "Regel: „{}“ (PID {}) hat CPU > {:.0} % genutzt - Priorität gesenkt", fr: "Règle : la priorité de '{}' (PID {}) a été réduite après une utilisation du processeur > { :.0} %", tr: "Kural: '{}' (PID {}) CPU'yu %{:.0} kullandı; önceliği düşürüldü", tw: "規則：「{}」（PID {}）的 CPU 使用率超過 {:.0}%——已降低優先順序", p.name, p.pid, rule.cpu));
@@ -480,21 +517,6 @@ impl Data {
                 } else {
                     self.rule_cnt.remove(&(ri, p.pid));
                 }
-            }
-        }
-        self.rule_cnt.retain(|(_, pid), _| cur.contains_key(pid));
-
-        // ---- история: одна запись в минуту ----
-        if !first {
-            let io = ((self.sample.disk_read + self.sample.disk_write) / 1024.0) as f32;
-            let top = if self.acc.n + step >= 60 { self.top_consumer() } else { String::new() };
-            let a = &mut self.acc;
-            let w = step as f32; // weighted by the seconds the sample covers: the averages stay per second
-            (a.n, a.cpu, a.mem, a.disk, a.net) = (a.n + step, a.cpu + self.cpu_total * w, a.mem + self.mem_pct * w, a.disk + io * w, a.net + ((rx + tx) / 1024.0) as f32 * w);
-            if a.n >= 60 {
-                let n = a.n as f32;
-                store::append_history(&format!("{};{:.0};{:.0};{:.0};{:.0};{}", timestamp(), a.cpu / n, a.mem / n, a.disk / n, a.net / n, top));
-                self.acc = HistAcc::default();
             }
         }
         notes
@@ -631,6 +653,99 @@ pub fn process_cmd(d: &Data, pid: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Only a child started by the test below runs this helper. It exits when its
+    // parent's pipe closes; no existing user process is targeted by the test.
+    #[test]
+    #[ignore = "helper process for persistent_priority_rules_follow_processes"]
+    fn priority_rule_child() {
+        use std::io::Read;
+        // `cargo test -- --ignored` must not leave a developer waiting on stdin.
+        if std::env::var_os("WINRUST_PRIORITY_RULE_TEST_CHILD").is_none() {
+            return;
+        }
+        let mut byte = [0];
+        let _ = std::io::stdin().read(&mut byte);
+    }
+
+    #[test]
+    fn persistent_priority_rules_follow_processes() {
+        use std::{os::windows::process::CommandExt, process::{Child, Command, Stdio}};
+        use winapi::um::winbase::{BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
+        struct TestChild(Child);
+        impl Drop for TestChild {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let spawn = || TestChild(Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "data::tests::priority_rule_child", "--test-threads=1"])
+            .env("WINRUST_PRIORITY_RULE_TEST_CHILD", "1")
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap());
+        let image = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_string();
+        let snapshot = |pid| Proc {
+            pid, ppid: 0, name: image.to_uppercase(), exe: None,
+            cpu: 0.0, avg: 0.0, mem: 0, commit: 0, disk: 0.0, net: 0.0,
+            gpu: 0.0, reasons: vec![], title: None, user: String::new(),
+        };
+        let child = spawn();
+        assert!(sys::set_priority(child.0.id(), NORMAL_PRIORITY_CLASS));
+        assert!(!sys::ensure_priority(child.0.id(), "different-image.exe", BELOW_NORMAL_PRIORITY_CLASS));
+        assert_eq!(sys::priority_name(child.0.id()), sys::PRIORITIES[2].0);
+        let mut d = Data::new(store::Settings::default());
+        store::set_priority_rule(&mut d.rules, &image, BELOW_NORMAL_PRIORITY_CLASS);
+        // Exercise persistence, then enforce at zero CPU usage (no threshold).
+        let mut cfg = store::Settings::default();
+        cfg.rules = d.rules.clone();
+        d.rules = store::parse(&store::render(&cfg)).rules;
+        d.procs = vec![snapshot(child.0.id())];
+        d.apply_rules(1);
+        assert_eq!(sys::priority_name(child.0.id()), sys::PRIORITIES[1].0);
+        assert_eq!(d.rules[0].hits, 1);
+        d.apply_rules(5); // minimized/tray cadence, already correct: no extra hit
+        assert_eq!(d.rules[0].hits, 1);
+        assert!(sys::set_priority(child.0.id(), NORMAL_PRIORITY_CLASS));
+        d.apply_rules(5);
+        assert_eq!(d.rules[0].hits, 2); // priority drift is corrected
+        d.rules[0].enabled = false;
+        assert!(sys::set_priority(child.0.id(), NORMAL_PRIORITY_CLASS));
+        d.apply_rules(1);
+        assert_eq!(sys::priority_name(child.0.id()), sys::PRIORITIES[2].0);
+        assert_eq!(d.rules[0].hits, 2);
+        d.rules[0].enabled = true;
+        d.procs[0].name = "lsass.exe".into();
+        d.rules[0].proc = "lsass.exe".into();
+        d.apply_rules(1); // protected names are excluded even in a saved rule
+        assert_eq!(sys::priority_name(child.0.id()), sys::PRIORITIES[2].0);
+        d.rules[0].proc = image.to_lowercase();
+        let second = spawn();
+        assert!(sys::set_priority(second.0.id(), NORMAL_PRIORITY_CLASS));
+        d.procs = vec![snapshot(child.0.id()), snapshot(second.0.id())];
+        d.apply_rules(1);
+        assert_eq!(d.rules[0].hits, 4); // every matching instance, including a new PID
+        assert_eq!(sys::priority_name(second.0.id()), sys::PRIORITIES[1].0);
+        d.procs = vec![snapshot(u32::MAX)];
+        d.apply_rules(1);
+        assert_eq!(d.rules[0].hits, 4); // inaccessible/vanished process is not a success
+        d.rules.clear();
+        assert!(sys::set_priority(second.0.id(), NORMAL_PRIORITY_CLASS));
+        d.procs = vec![snapshot(second.0.id())];
+        d.apply_rules(1);
+        assert_eq!(sys::priority_name(second.0.id()), sys::PRIORITIES[2].0);
+
+        // Keep an explicit Normal rule from fighting a legacy lowering rule,
+        // even when that legacy rule's CPU threshold is exceeded.
+        d.rules = store::parse(&format!("rule={image}|-1|0|lower|0")).rules;
+        store::set_priority_rule(&mut d.rules, &image, NORMAL_PRIORITY_CLASS);
+        d.apply_rules(1);
+        assert_eq!(d.rules[0].hits, 0);
+        assert_eq!(sys::priority_name(second.0.id()), sys::PRIORITIES[2].0);
+        d.rule_cnt.insert((0, second.0.id()), 59);
+        d.reset_rule_timers();
+        assert!(d.rule_cnt.is_empty());
+    }
 
     #[test]
     fn series_keeps_only_cap_points() {
