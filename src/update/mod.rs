@@ -35,7 +35,7 @@ fn targets(name: &str) -> Vec<PathBuf> {
         "Task manager.exe" => vec![tm_dir().join("rtaskmgr-win32.exe")],
         "rs-du.exe" => vec![tm_dir().join(name)],
         "debloat.exe" => vec![tm_dir().join(name), db_dir().join(name)],
-        "topbar.exe" | "reshell.exe" => vec![bar_dir().join(name)],
+        "topbar.exe" | "reshell.exe" | "oxid-settings.exe" => vec![bar_dir().join(name)],
         "rust-explorer.exe" => vec![rx_dir().join(name), files_dir().join(FILES_EXE)],
         "rs-shell.exe" => vec![rx_dir().join(name)],
         "wintools.exe" => vec![wt_dir().join(name)],
@@ -99,6 +99,26 @@ pub(crate) fn autoupdate() -> Result<String, String> {
     r.and(own)
 }
 
+/// Whether an installed target should be replaced, or (for newly bundled `oxid-settings.exe`) installed alongside an existing `topbar.exe`.
+fn needs_update(name: &str, t: &Path, sha: &str) -> bool {
+    match fs::read(t) {
+        Ok(b) => sha256_hex(&b) != sha,
+        Err(_) => !t.exists() && name == "oxid-settings.exe" && bar_dir().join("topbar.exe").is_file(),
+    }
+}
+
+/// Swaps existing targets atomically and copies any newly bundled companion target that is not yet on disk.
+fn apply_targets(tmp: &Path, targets: &[PathBuf]) -> Result<(), String> {
+    let (existing, missing): (Vec<PathBuf>, Vec<PathBuf>) = targets.iter().cloned().partition(|t| t.exists());
+    if !existing.is_empty() {
+        swap_all(tmp, &existing)?;
+    }
+    for t in &missing {
+        put(tmp, t)?;
+    }
+    Ok(())
+}
+
 /// A release may ship WinRust.exe alone (the plugins ride inside it). Once the auto-updater has put such a release in
 /// (version.txt is this copy's own version), this copy replaces installed plugins that differ from the ones it carries,
 /// once per version (plugins.txt). A plugin updated by hand afterwards (`update`, a dev build) is left alone.
@@ -112,12 +132,12 @@ fn from_self(work: &Path) -> Result<String, String> {
     let (mut done, mut errs) = (vec![], vec![]);
     for (name, bytes) in PAYLOAD.iter() {
         let sha = sha256_hex(bytes);
-        let stale: Vec<PathBuf> = targets(name).into_iter().filter(|t| fs::read(t).is_ok_and(|b| sha256_hex(&b) != sha)).collect();
+        let stale: Vec<PathBuf> = targets(name).into_iter().filter(|t| needs_update(name, t, &sha)).collect();
         if stale.is_empty() {
             continue;
         }
         let tmp = work.join(name);
-        match fs::write(&tmp, bytes).map_err(|e| format!("{name}: {e}")).and_then(|_| swap_all(&tmp, &stale)) {
+        match fs::write(&tmp, bytes).map_err(|e| format!("{name}: {e}")).and_then(|_| apply_targets(&tmp, &stale)) {
             Ok(()) => done.push(*name),
             Err(e) => errs.push(e),
         }
@@ -178,7 +198,7 @@ fn check(work: &Path) -> Result<String, String> {
     }
     let (mut done, mut errs) = (vec![], vec![]);
     for (sha, name) in &m.files {
-        let stale: Vec<PathBuf> = targets(name).into_iter().filter(|t| fs::read(t).is_ok_and(|b| sha256_hex(&b) != *sha)).collect();
+        let stale: Vec<PathBuf> = targets(name).into_iter().filter(|t| needs_update(name, t, sha)).collect();
         if stale.is_empty() {
             continue; // not installed, or already this version
         }
@@ -188,7 +208,7 @@ fn check(work: &Path) -> Result<String, String> {
             let b = fs::read(&tmp).map_err(|e| e.to_string())?;
             if sha256_hex(&b) == *sha { Ok(()) } else { Err(tf!("{name}: хеш не совпадает с манифестом", "{name}: hash does not match the manifest", ja: "{name}: ハッシュがマニフェストと一致しません", pt: "{name}: o hash não corresponde ao manifesto", zh: "{name}：哈希与清单不匹配", es: "{name}: el hash no coincide con el manifiesto", de: "{name}: Hash stimmt nicht mit dem Manifest überein", fr: "{name} : le hachage ne correspond pas au manifeste", tr: "{name}: hash değeri manifestoyla uyuşmuyor", tw: "{name}：雜湊值與資訊清單不符")) }
         });
-        match got.and_then(|_| swap_all(&tmp, &stale)) {
+        match got.and_then(|_| apply_targets(&tmp, &stale)) {
             Ok(()) => done.push(name.as_str()),
             Err(e) => errs.push(e),
         }

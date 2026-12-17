@@ -1478,7 +1478,6 @@ impl App {
         d.cfg.sort = sc;
         d.cfg.desc = sd;
         d.cfg.rules = d.rules.clone();
-        d.cfg.etw = d.etw.is_some();
         let (p, s) = (self.win.position(), self.win.size());
         if p.0 > -10000 && s.0 > 100 {
             d.cfg.pos = p;

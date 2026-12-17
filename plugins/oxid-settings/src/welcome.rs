@@ -14,13 +14,15 @@ pub(crate) const WINDOW: (f32, f32) = (880.0, 680.0);
 /// The three sizes offered here, as places in `st::DOCK_HEIGHTS` and `st::DOCK_ICONS`: S, M and XL of the settings.
 const SIZES: [usize; 3] = [1, 2, 4];
 
-const TIPS: [(Icon, Color, &str); 5] = [
-    (Icon::Gear, Color::INDIGO, "Right-click the dock and choose Oxid settings to come back to all of this."),
-    (Icon::Camera, Color::BLUE, "Print Screen lets you pick an area. Click the notice that follows to mark the picture up."),
-    (Icon::Layers, Color::PURPLE, "Point at an app on the dock to see its windows, then click the one you want."),
-    (Icon::Window, Color::TEAL, "Click the bottom right corner of the screen to show the desktop."),
-    (Icon::Info, Color::ORANGE, "Not for you? uninstall.cmd in the folder you downloaded puts WinRust's own bar back."),
-];
+fn tips() -> [(Icon, Color, &'static str); 5] {
+    [
+        (Icon::Gear, Color::INDIGO, t!("Нажмите правой кнопкой по доку и выберите «Настройки Oxid», чтобы вернуться к этим параметрам.", "Right-click the dock and choose Oxid settings to come back to all of this.")),
+        (Icon::Camera, Color::BLUE, t!("Print Screen позволяет выбрать область экрана. Нажмите на уведомление после снимка, чтобы сделать пометки.", "Print Screen lets you pick an area. Click the notice that follows to mark the picture up.")),
+        (Icon::Layers, Color::PURPLE, t!("Наведите курсор на приложение на доке, чтобы увидеть его окна, и нажмите на нужное.", "Point at an app on the dock to see its windows, then click the one you want.")),
+        (Icon::Window, Color::TEAL, t!("Нажмите в правый нижний угол экрана, чтобы показать рабочий стол.", "Click the bottom right corner of the screen to show the desktop.")),
+        (Icon::Info, Color::ORANGE, t!("Не подошло? Переключите стиль через контекстное меню панели или удалите WinRust через WinRust.exe или Параметры Windows -> Установленные приложения.", "Not for you? Switch style from the bar's right-click menu, or uninstall via WinRust.exe or Windows Settings -> Installed apps.")),
+    ]
+}
 
 /// Which of the three sizes a dock `dock` logical px high is nearest to.
 pub(crate) fn size_of(dock: u8) -> usize {
@@ -30,10 +32,10 @@ pub(crate) fn size_of(dock: u8) -> usize {
 /// What a maximized window does, in the user's words.
 fn maximized(fill: usize, float: usize) -> &'static str {
     match (fill, float) {
-        (0, _) => "Windows you maximize stop above the dock, so it is always in view.",
-        (_, 0) => "Windows you maximize take the whole screen. The dock folds into a small notch on the bottom edge: point at it and the dock stands up.",
-        (_, 1) => "Windows you maximize take the whole screen. The dock hides until the pointer reaches the bottom edge.",
-        _ => "Windows you maximize take the whole screen, and the dock stays on top of them.",
+        (0, _) => t!("Развёрнутые окна останавливаются над доком, поэтому он всегда на виду.", "Windows you maximize stop above the dock, so it is always in view."),
+        (_, 0) => t!("Развёрнутые окна занимают весь экран. Док сворачивается в небольшой выступ у нижнего края: наведите на него, и док поднимется.", "Windows you maximize take the whole screen. The dock folds into a small notch on the bottom edge: point at it and the dock stands up."),
+        (_, 1) => t!("Развёрнутые окна занимают весь экран. Док скрывается, пока курсор не коснётся нижнего края экрана.", "Windows you maximize take the whole screen. The dock hides until the pointer reaches the bottom edge."),
+        _ => t!("Развёрнутые окна занимают весь экран, а док остаётся поверх них.", "Windows you maximize take the whole screen, and the dock stays on top of them."),
     }
 }
 
@@ -61,32 +63,32 @@ impl Glass {
                     let w = ui.available_width();
                     ui.vertical(w, |ui| {
                         ui.spacing = 2.0;
-                        ui.heading("Welcome to Oxid");
-                        ui.secondary("Five choices set up your dock. It changes as you pick.");
+                        ui.heading(t!("Добро пожаловать в Oxid", "Welcome to Oxid"));
+                        ui.secondary(t!("Пять настроек задают вид дока. Изменения применяются сразу.", "Five choices set up your dock. It changes as you pick."));
                     });
                 });
                 ui.space(4.0);
-                section(ui, "Look", |ui| {
+                section(ui, t!("Внешний вид", "Look"), |ui| {
                     ui.spacing = 4.0;
-                    SettingsRow::new("Appearance").icon(Icon::Moon, Color::PURPLE).show(ui, |ui| {
-                        ui.add(Segmented::new(&mut appearance, &["Light", "Dark", "Auto"]).width(240.0));
+                    SettingsRow::new(t!("Тема", "Appearance")).icon(Icon::Moon, Color::PURPLE).show(ui, |ui| {
+                        ui.add(Segmented::new(&mut appearance, &[t!("Светлая", "Light"), t!("Тёмная", "Dark"), t!("Авто", "Auto")]).width(280.0));
                     });
-                    ui.caption("Auto follows the light or dark mode of Windows.");
+                    ui.caption(t!("Режим «Авто» следует светлой или тёмной теме Windows.", "Auto follows the light or dark mode of Windows."));
                     ui.separator();
-                    SettingsRow::new("Accent").icon(Icon::Palette, Color::PINK).show(ui, |ui| swatches(ui, &mut accent));
+                    SettingsRow::new(t!("Акцент", "Accent")).icon(Icon::Palette, Color::PINK).show(ui, |ui| swatches(ui, &mut accent));
                 });
-                section(ui, "Dock", |ui| {
+                section(ui, t!("Док", "Dock"), |ui| {
                     ui.spacing = 4.0;
-                    SettingsRow::new("Size").icon(Icon::Grid, Color::BLUE).show(ui, |ui| {
-                        ui.add(Segmented::new(&mut size, &["Small", "Medium", "Large"]).width(240.0));
+                    SettingsRow::new(t!("Размер", "Size")).icon(Icon::Grid, Color::BLUE).show(ui, |ui| {
+                        ui.add(Segmented::new(&mut size, &[t!("Маленький", "Small"), t!("Средний", "Medium"), t!("Большой", "Large")]).width(280.0));
                     });
                     ui.separator();
-                    SettingsRow::new("Search").icon(Icon::Search, Color::ORANGE).show(ui, |ui| {
-                        ui.add(Segmented::new(&mut search, &["Off", "Icon", "Pill"]).width(240.0));
+                    SettingsRow::new(t!("Поиск", "Search")).icon(Icon::Search, Color::ORANGE).show(ui, |ui| {
+                        ui.add(Segmented::new(&mut search, &[t!("Выкл", "Off"), t!("Значок", "Icon"), t!("Поле", "Pill")]).width(280.0));
                     });
                     ui.separator();
-                    SettingsRow::new("Maximized windows").icon(Icon::Window, Color::TEAL).show(ui, |ui| {
-                        ui.add(Segmented::new(&mut fill, &["Above the dock", "Whole screen"]).width(240.0));
+                    SettingsRow::new(t!("Развёрнутые окна", "Maximized windows")).icon(Icon::Window, Color::TEAL).show(ui, |ui| {
+                        ui.add(Segmented::new(&mut fill, &[t!("Над доком", "Above the dock"), t!("Весь экран", "Whole screen")]).width(280.0));
                     });
                     ui.caption(maximized(fill, float));
                 });
@@ -95,10 +97,10 @@ impl Glass {
 
         let mut go = None; // Some(true): done, the window closes; Some(false): on to the settings
         Panel::new("welcome-tips", right).padding(18.0).show(ctx, |ui| {
-            ui.subheading("Good to know");
+            ui.subheading(t!("Полезно знать", "Good to know"));
             ui.space(6.0);
             let w = ui.available_width();
-            for (icon, color, text) in TIPS {
+            for (icon, color, text) in tips() {
                 ui.horizontal(|ui| {
                     let r = ui.allocate(vec2(28.0, 28.0));
                     {
@@ -116,10 +118,10 @@ impl Glass {
             let row = Rect { min: vec2(right.min.x + 18.0, right.max.y - 18.0 - 34.0), max: vec2(right.max.x - 18.0, right.max.y - 18.0) };
             let half = ((row.width() - 8.0) / 2.0).floor();
             ui.row_in_rect("go", row, |ui| {
-                if ui.add(Button::new("More settings").width(half)).clicked() {
+                if ui.add(Button::new(t!("Все настройки", "More settings")).width(half)).clicked() {
                     go = Some(false);
                 }
-                if ui.add(Button::new("Done").prominent().width(half)).clicked() {
+                if ui.add(Button::new(t!("Готово", "Done")).prominent().width(half)).clicked() {
                     go = Some(true);
                 }
             });
@@ -169,7 +171,7 @@ mod tests {
 
     #[test]
     fn maximized_windows_are_said_as_they_behave() {
-        assert!(maximized(0, 0).contains("above the dock"));
-        assert!(maximized(1, 0).contains("notch") && maximized(1, 1).contains("hides") && maximized(1, 2).contains("stays on top"));
+        assert!(maximized(0, 0).contains("над доком"));
+        assert!(maximized(1, 0).contains("выступ") && maximized(1, 1).contains("скрывается") && maximized(1, 2).contains("поверх них"));
     }
 }

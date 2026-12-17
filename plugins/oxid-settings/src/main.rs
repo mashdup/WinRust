@@ -8,21 +8,24 @@
 //!                                       --page <0..2> picks the page of the settings, --tall <height> a taller window
 #![windows_subsystem = "windows"]
 
+#[macro_use]
+extern crate winrust_common;
+
 use rust_glass::prelude::*;
 use winrust_common::style::{self as st, GlassCfg};
 
 mod welcome; // the first-run page
 
 /// The accent colours of macOS, as `colors.txt` writes them.
-const ACCENTS: [(&str, u32); 8] = [
-    ("Blue", 0x0A84FF),
-    ("Purple", 0xBF5AF2),
-    ("Pink", 0xFF375F),
-    ("Red", 0xFF453A),
-    ("Orange", 0xFF9F0A),
-    ("Yellow", 0xFFD60A),
-    ("Green", 0x30D158),
-    ("Graphite", 0x8E8E93),
+const ACCENTS: [(&str, &str, u32); 8] = [
+    ("Синий", "Blue", 0x0A84FF),
+    ("Фиолетовый", "Purple", 0xBF5AF2),
+    ("Розовый", "Pink", 0xFF375F),
+    ("Красный", "Red", 0xFF453A),
+    ("Оранжевый", "Orange", 0xFF9F0A),
+    ("Жёлтый", "Yellow", 0xFFD60A),
+    ("Зелёный", "Green", 0x30D158),
+    ("Графитовый", "Graphite", 0x8E8E93),
 ];
 
 struct Glass {
@@ -64,7 +67,7 @@ fn read_accent() -> usize {
         .filter_map(|l| l.split_once('='))
         .find(|(k, _)| k.trim() == "accent")
         .and_then(|(_, v)| u32::from_str_radix(v.trim(), 16).ok())
-        .and_then(|v| ACCENTS.iter().position(|a| a.1 == v))
+        .and_then(|v| ACCENTS.iter().position(|a| a.2 == v))
         .unwrap_or(0)
 }
 
@@ -74,7 +77,7 @@ fn write_accent(i: usize) {
     let old = std::fs::read_to_string(&p).unwrap_or_default();
     let mut lines: Vec<String> = old.lines().filter(|l| !l.trim_start().starts_with("accent=") && !l.trim().is_empty()).map(str::to_string).collect();
     if i != 0 {
-        lines.push(format!("accent={:06X}", ACCENTS[i].1));
+        lines.push(format!("accent={:06X}", ACCENTS[i].2));
     }
     let _ = std::fs::create_dir_all(p.parent().unwrap());
     if lines.is_empty() {
@@ -86,7 +89,7 @@ fn write_accent(i: usize) {
 
 /// The accents as a row of round swatches; a click picks one.
 fn swatches(ui: &mut Ui, accent: &mut usize) {
-    for (i, (name, c)) in ACCENTS.iter().enumerate() {
+    for (i, (ru, en, c)) in ACCENTS.iter().enumerate() {
         let r = ui.allocate_response(vec2(30.0, 30.0), Sense::Click);
         if r.clicked() {
             *accent = i;
@@ -98,7 +101,7 @@ fn swatches(ui: &mut Ui, accent: &mut usize) {
             p.stroke(r.rect, Corner::Capsule, 2.0, Color::WHITE.alpha(0.9));
             p.icon(r.rect.center(), 14.0, Icon::Check, Color::WHITE);
         }
-        r.on_hover_text(ui, name);
+        r.on_hover_text(ui, t!(*ru, *en));
     }
 }
 
@@ -224,7 +227,7 @@ impl Glass {
         let dark = self.dark();
         ctx.theme.dark = dark;
         let ink = if dark { Color::WHITE } else { Color::gray(0.1) };
-        let accent = hex(ACCENTS[self.accent].1);
+        let accent = hex(ACCENTS[self.accent].2);
         let colors = [accent, Color::ORANGE, Color::GREEN, Color::PINK, Color::INDIGO, Color::TEAL];
         let icons = [Icon::Folder, Icon::Mail, Icon::Music, Icon::Photo, Icon::Calendar, Icon::Gear];
         let dots = self.cfg.dots;
@@ -269,7 +272,7 @@ impl Glass {
 impl App for Glass {
     fn setup(&mut self, ctx: &mut Context) {
         ctx.theme.dark = true;
-        ctx.theme.accent = hex(ACCENTS[self.accent].1);
+        ctx.theme.accent = hex(ACCENTS[self.accent].2);
         if let Some((w, h, px)) = self.wall.take() {
             self.wall_size = (w as f32, h as f32);
             self.wall_id = Some(ctx.add_image(w, h, px));
@@ -282,7 +285,7 @@ impl App for Glass {
     fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
         let screen = ctx.screen;
         ctx.theme.dark = true;
-        ctx.theme.accent = hex(ACCENTS[self.accent].1);
+        ctx.theme.accent = hex(ACCENTS[self.accent].2);
         // the wallpaper, cropped to fill the window
         match self.wall_id {
             Some(id) => {
@@ -324,11 +327,11 @@ impl Glass {
                 ui.space(8.0);
             }
             ui.heading("Oxid");
-            ui.secondary("Liquid Glass for WinRust");
+            ui.secondary(t!("Liquid Glass для WinRust", "Liquid Glass for WinRust"));
             ui.space(14.0);
-            nav_list(ui, &mut self.page, &[(Icon::Drop, "Appearance"), (Icon::Grid, "Dock"), (Icon::Home, "Start & Clock")]);
+            nav_list(ui, &mut self.page, &[(Icon::Drop, t!("Оформление", "Appearance")), (Icon::Grid, t!("Док", "Dock")), (Icon::Home, t!("Пуск и часы", "Start & Clock"))]);
             ui.space(10.0);
-            if ui.link("Welcome page").clicked() {
+            if ui.link(t!("Приветствие", "Welcome page")).clicked() {
                 self.welcome = true;
             }
         });
@@ -355,79 +358,79 @@ impl Glass {
         Panel::new("main", content).padding(18.0).show(ctx, |ui| {
             ScrollArea::new().show(ui, |ui| match page {
                 0 => {
-                    section(ui, "Material", |ui| {
+                    section(ui, t!("Материал", "Material"), |ui| {
                         ui.spacing = 4.0;
                         SettingsRow::new("Liquid Glass").icon(Icon::Drop, Color::TEAL).show(ui, |ui| {
                             ui.add(Toggle::new(&mut cfg.liquid));
                         });
                         ui.separator();
-                        SettingsRow::new("Appearance").icon(Icon::Moon, Color::PURPLE).show(ui, |ui| {
-                            ui.add(Segmented::new(&mut appearance, &["Light", "Dark", "Auto"]).width(220.0));
+                        SettingsRow::new(t!("Тема", "Appearance")).icon(Icon::Moon, Color::PURPLE).show(ui, |ui| {
+                            ui.add(Segmented::new(&mut appearance, &[t!("Светлая", "Light"), t!("Тёмная", "Dark"), t!("Авто", "Auto")]).width(250.0));
                         });
                         ui.separator();
-                        SettingsRow::new("Tint").icon(Icon::Layers, Color::INDIGO).show(ui, |ui| {
+                        SettingsRow::new(t!("Оттенок", "Tint")).icon(Icon::Layers, Color::INDIGO).show(ui, |ui| {
                             ui.add(Slider::new(&mut tint, 0.0..=1.0).width(200.0));
                         });
                         ui.separator();
-                        SettingsRow::new("Clarity").icon(Icon::Eye, Color::BLUE).show(ui, |ui| {
+                        SettingsRow::new(t!("Прозрачность", "Clarity")).icon(Icon::Eye, Color::BLUE).show(ui, |ui| {
                             ui.add(Slider::new(&mut clarity, 0.0..=1.0).width(200.0));
                         });
                         if cfg.liquid {
                             ui.separator();
-                            SettingsRow::new("Refresh").icon(Icon::Layers, Color::GREEN).show(ui, |ui| {
+                            SettingsRow::new(t!("Обновление", "Refresh")).icon(Icon::Layers, Color::GREEN).show(ui, |ui| {
                                 const EVERY: [u8; 5] = [0, 1, 2, 5, 10];
                                 let was = EVERY.iter().rposition(|&s| s <= cfg.look).unwrap_or(0);
                                 let mut pick = was;
-                                ui.add(Segmented::new(&mut pick, &["Off", "1 s", "2 s", "5 s", "10 s"]).width(260.0));
+                                ui.add(Segmented::new(&mut pick, &[t!("Выкл", "Off"), t!("1 с", "1 s"), t!("2 с", "2 s"), t!("5 с", "5 s"), t!("10 с", "10 s")]).width(280.0));
                                 if pick != was {
                                     cfg.look = EVERY[pick];
                                 }
                             });
                             ui.caption(match cfg.look {
-                                0 => "The glass looks at what is behind it only when a window comes, goes or moves under the dock.",
-                                1 => "The glass looks at what is behind it every second while a window lies under the dock, and blends each look into the next: it never stands still. Uses the most processor time.",
-                                _ => "How often the glass looks at what is behind it while a window lies under the dock. Each new look is blended in over a second.",
+                                0 => t!("Стекло обновляет фон только когда окно появляется, исчезает или двигается под доком.", "The glass looks at what is behind it only when a window comes, goes or moves under the dock."),
+                                1 => t!("Стекло обновляет фон каждую секунду, пока под доком есть окно, плавно переходя к новому кадру. Больше всего нагружает процессор.", "The glass looks at what is behind it every second while a window lies under the dock, and blends each look into the next: it never stands still. Uses the most processor time."),
+                                _ => t!("Как часто стекло обновляет фон, пока под доком есть окно. Каждый новый кадр плавно проявляется за секунду.", "How often the glass looks at what is behind it while a window lies under the dock. Each new look is blended in over a second."),
                             });
                         }
                     });
-                    section(ui, "Accent", |ui| {
+                    section(ui, t!("Акцент", "Accent"), |ui| {
                         ui.horizontal(|ui| swatches(ui, &mut accent));
                     });
-                    section(ui, "Font", |ui| {
+                    section(ui, t!("Шрифт", "Font"), |ui| {
                         ui.add(Segmented::new(&mut font, &["Inter", "Segoe UI Variable", "Segoe UI"]).fit());
-                        ui.caption("Inter is the open font closest to the Mac's own.");
+                        ui.caption(t!("Inter: открытый шрифт, наиболее близкий к шрифту macOS.", "Inter is the open font closest to the Mac's own."));
                     });
                 }
                 1 => {
-                    section(ui, "Dock", |ui| {
+                    section(ui, t!("Док", "Dock"), |ui| {
                         ui.spacing = 4.0;
                         let mut height = st::nearest_size(&st::DOCK_HEIGHTS, cfg.dock as f32);
-                        SettingsRow::new("Dock size").icon(Icon::Window, Color::TEAL).show(ui, |ui| {
+                        SettingsRow::new(t!("Размер дока", "Dock size")).icon(Icon::Window, Color::TEAL).show(ui, |ui| {
                             ui.add(Segmented::new(&mut height, &["XS", "S", "M", "L", "XL"]).width(230.0));
                         });
                         cfg.dock = st::DOCK_HEIGHTS[height.min(4)];
                         ui.separator();
-                        SettingsRow::new("Icon size").icon(Icon::Grid, Color::BLUE).show(ui, |ui| {
+                        SettingsRow::new(t!("Размер значков", "Icon size")).icon(Icon::Grid, Color::BLUE).show(ui, |ui| {
                             ui.add(Segmented::new(&mut icon, &["XS", "S", "M", "L", "XL"]).width(230.0));
                         });
-                        ui.caption("The clock and the status symbols follow the dock size. An icon keeps a little air above and below, so a small dock holds a smaller icon.");
+                        ui.caption(t!("Часы и значки состояния подстраиваются под высоту дока. У значков остаётся отступ сверху и снизу, поэтому на небольшом доке они меньше.", "The clock and the status symbols follow the dock size. An icon keeps a little air above and below, so a small dock holds a smaller icon."));
                         ui.separator();
-                        SettingsRow::new("Roundness").icon(Icon::Window, Color::PURPLE).show(ui, |ui| {
+                        SettingsRow::new(t!("Скругление", "Roundness")).icon(Icon::Window, Color::PURPLE).show(ui, |ui| {
                             ui.add(Slider::new(&mut round, 0.0..=1.0).width(200.0));
                         });
                     });
-                    section(ui, "Maximized apps", |ui| {
+                    section(ui, t!("Развёрнутые окна", "Maximized apps"), |ui| {
                         ui.spacing = 4.0;
-                        ui.add(Segmented::new(&mut fill, &["With the dock below", "Full screen"]).fit());
-                        ui.caption(if fill == 1 { "Maximized apps take the whole screen. The apps switched on below keep the dock under them instead." } else { "Maximized apps stop above the dock. The apps switched on below take the whole screen instead." });
+                        ui.add(Segmented::new(&mut fill, &[t!("Над доком", "With the dock below"), t!("Во весь экран", "Full screen")]).fit());
+                        ui.caption(if fill == 1 { t!("Развёрнутые окна занимают весь экран. Выбранные ниже приложения останавливаются над доком.", "Maximized apps take the whole screen. The apps switched on below keep the dock under them instead.") } else { t!("Развёрнутые окна останавливаются над доком. Выбранные ниже приложения занимают весь экран.", "Maximized apps stop above the dock. The apps switched on below take the whole screen instead.") });
                         ui.separator();
-                        SettingsRow::new("Dock over a full-screen app").icon(Icon::Eye, Color::TEAL).show(ui, |ui| {
-                            ui.add(Segmented::new(&mut float, &["Notch", "Hides", "Stays"]).width(270.0));
+                        SettingsRow::new(t!("Док поверх полноэкранного окна", "Dock over a full-screen app")).icon(Icon::Eye, Color::TEAL).show(ui, |ui| {
+                            ui.add(Segmented::new(&mut float, &[t!("Выступ", "Notch"), t!("Скрыт", "Hides"), t!("Поверх", "Stays")]).width(280.0));
                         });
                         ui.caption(match float {
-                            0 => "The dock folds into a small notch on the bottom edge with the running apps and the clock. It stands up when you point at it.",
-                            1 => "The dock hides completely until the pointer reaches the bottom edge of the screen.",
-                            _ => "The dock stays visible over full-screen apps.",
+                            0 => t!("Док сворачивается в компактный выступ у нижнего края с запущенными приложениями и часами. Наведите на него, чтобы поднять док.", "The dock folds into a small notch on the bottom edge with the running apps and the clock. It stands up when you point at it."),
+                            1 => t!("Док полностью скрывается, пока курсор не коснётся нижнего края экрана.", "The dock hides completely until the pointer reaches the bottom edge of the screen."),
+                            _ => t!("Док остаётся видимым поверх полноэкранных приложений.", "The dock stays visible over full-screen apps."),
                         });
                         for (exe, name) in &offer {
                             ui.separator();
@@ -440,64 +443,64 @@ impl Glass {
                             }
                         }
                     });
-                    section(ui, "On the dock", |ui| {
+                    section(ui, t!("На доке", "On the dock"), |ui| {
                         ui.spacing = 4.0;
-                        SettingsRow::new("Search").icon(Icon::Search, Color::ORANGE).show(ui, |ui| {
-                            ui.add(Segmented::new(&mut search, &["Off", "Icon", "Pill"]).width(220.0));
+                        SettingsRow::new(t!("Поиск", "Search")).icon(Icon::Search, Color::ORANGE).show(ui, |ui| {
+                            ui.add(Segmented::new(&mut search, &[t!("Выкл", "Off"), t!("Значок", "Icon"), t!("Поле", "Pill")]).width(240.0));
                         });
                         ui.separator();
-                        SettingsRow::new("Task View and desktops").icon(Icon::Layers, Color::INDIGO).show(ui, |ui| {
+                        SettingsRow::new(t!("Представление задач и рабочие столы", "Task View and desktops")).icon(Icon::Layers, Color::INDIGO).show(ui, |ui| {
                             ui.add(Toggle::new(&mut cfg.taskview));
                         });
                         ui.separator();
-                        SettingsRow::new("Notifications").icon(Icon::Bell, Color::RED).show(ui, |ui| {
+                        SettingsRow::new(t!("Уведомления", "Notifications")).icon(Icon::Bell, Color::RED).show(ui, |ui| {
                             ui.add(Toggle::new(&mut cfg.bell));
                         });
                         ui.separator();
-                        SettingsRow::new("Show running apps").icon(Icon::Flash, Color::GREEN).show(ui, |ui| {
+                        SettingsRow::new(t!("Индикаторы запущенных приложений", "Show running apps")).icon(Icon::Flash, Color::GREEN).show(ui, |ui| {
                             ui.add(Toggle::new(&mut cfg.dots));
                         });
                     });
                 }
                 _ => {
-                    section(ui, "Start", |ui| {
+                    section(ui, t!("Пуск", "Start"), |ui| {
                         ui.spacing = 4.0;
-                        SettingsRow::new("Quick access").icon(Icon::Star, Color::YELLOW).show(ui, |ui| {
+                        SettingsRow::new(t!("Быстрый доступ", "Quick access")).icon(Icon::Star, Color::YELLOW).show(ui, |ui| {
                             ui.add(Toggle::new(&mut cfg.favorites));
                         });
                         if cfg.favorites {
-                            SettingsRow::new("Rows").show(ui, |ui| {
+                            SettingsRow::new(t!("Строки", "Rows")).show(ui, |ui| {
                                 let mut rows = (cfg.rows as usize).clamp(1, 4) - 1;
                                 ui.add(Segmented::new(&mut rows, &["1", "2", "3", "4"]).width(200.0));
                                 cfg.rows = rows as u8 + 1;
                             });
-                            SettingsRow::new("Fill up with the apps you open most").show(ui, |ui| {
+                            SettingsRow::new(t!("Заполнять часто открываемыми приложениями", "Fill up with the apps you open most")).show(ui, |ui| {
                                 ui.add(Toggle::new(&mut cfg.mostused));
                             });
                         }
                         ui.caption(if cfg.mostused {
-                            "Six apps a row: the ones pinned to Start, then the ones you open most. More pins than the rows hold add a row. Right-click a tile to pin it or take it off."
+                            t!("По шесть приложений в строке: закреплённые в Пуске, затем часто открываемые. Если закреплено больше, добавляется строка. Правый клик по плитке закрепляет или открепляет её.", "Six apps a row: the ones pinned to Start, then the ones you open most. More pins than the rows hold add a row. Right-click a tile to pin it or take it off.")
                         } else {
-                            "Six apps a row: only the ones pinned to Start. More pins than the rows hold add a row. Right-click an app in the list to pin it."
+                            t!("По шесть приложений в строке: только закреплённые в Пуске. Если закреплено больше, добавляется строка. Правый клик по приложению в списке закрепляет его.", "Six apps a row: only the ones pinned to Start. More pins than the rows hold add a row. Right-click an app in the list to pin it.")
                         });
                     });
-                    section(ui, "App list", |ui| {
+                    section(ui, t!("Список приложений", "App list"), |ui| {
                         ui.spacing = 4.0;
-                        SettingsRow::new("Recent apps first").icon(Icon::Layers, Color::BLUE).show(ui, |ui| {
+                        SettingsRow::new(t!("Недавние приложения сверху", "Recent apps first")).icon(Icon::Layers, Color::BLUE).show(ui, |ui| {
                             let mut pick = match cfg.recent { 0 => 0, 1..=4 => 1, 5..=6 => 2, _ => 3 };
-                            ui.add(Segmented::new(&mut pick, &["Off", "4", "6", "8"]).width(200.0));
+                            ui.add(Segmented::new(&mut pick, &[t!("Выкл", "Off"), "4", "6", "8"]).width(200.0));
                             cfg.recent = [0, 4, 6, 8][pick];
                         });
-                        ui.caption(if cfg.recent == 0 { "The list runs from A to Z." } else { "Apps you just installed lead the list until you open them, then the ones you used last. The rest follows from A to Z." });
+                        ui.caption(if cfg.recent == 0 { t!("Список идёт по алфавиту.", "The list runs from A to Z.") } else { t!("Сначала идут недавно установленные приложения (пока вы их не откроете), затем последние открытые. Остальные по алфавиту.", "Apps you just installed lead the list until you open them, then the ones you used last. The rest follows from A to Z.") });
                         ui.separator();
-                        SettingsRow::new("Mod store").icon(Icon::Download, Color::PURPLE).show(ui, |ui| {
+                        SettingsRow::new(t!("Магазин модов", "Mod store")).icon(Icon::Download, Color::PURPLE).show(ui, |ui| {
                             ui.add(Toggle::new(&mut cfg.store));
                         });
-                        ui.caption("A row for WinRust's mod store at the top of Start. It needs WinRust's search.");
+                        ui.caption(t!("Строка магазина модов WinRust вверху меню Пуск. Требует поиск WinRust.", "A row for WinRust's mod store at the top of Start. It needs WinRust's search."));
                     });
-                    section(ui, "Side list", |ui| {
+                    section(ui, t!("Боковой список", "Side list"), |ui| {
                         ui.spacing = 4.0;
-                        SettingsRow::new("Places and tools beside the list").icon(Icon::Folder, Color::TEAL).show(ui, |ui| {
+                        SettingsRow::new(t!("Папки и инструменты рядом со списком", "Places and tools beside the list")).icon(Icon::Folder, Color::TEAL).show(ui, |ui| {
                             let mut on = cfg.links != 0;
                             ui.add(Toggle::new(&mut on));
                             if on != (cfg.links != 0) {
@@ -510,17 +513,17 @@ impl Glass {
                             ui.grid(2, 16.0, |ui, col| {
                                 for (i, link) in st::START_LINKS.iter().enumerate().filter(|(i, _)| (*i >= half) == (col == 1)) {
                                     let mut on = links & (1 << i) != 0;
-                                    ui.checkbox(&mut on, link.1);
+                                    ui.checkbox(&mut on, t!(link.2, link.1));
                                     links = links & !(1 << i) | (on as u32) << i;
                                 }
                             });
                             cfg.links = links;
-                            ui.caption("Shown in this order. Start has room for ten. Search results take their place while you type.");
+                            ui.caption(t!("Показываются в этом порядке. В Пуске помещается десять пунктов. Во время ввода их заменяют результаты поиска.", "Shown in this order. Start has room for ten. Search results take their place while you type."));
                         }
                     });
-                    section(ui, "Clock", |ui| {
+                    section(ui, t!("Часы", "Clock"), |ui| {
                         ui.spacing = 4.0;
-                        SettingsRow::new("Show seconds").icon(Icon::Calendar, Color::RED).show(ui, |ui| {
+                        SettingsRow::new(t!("Показывать секунды", "Show seconds")).icon(Icon::Calendar, Color::RED).show(ui, |ui| {
                             ui.add(Toggle::new(&mut cfg.seconds));
                         });
                     });

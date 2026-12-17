@@ -354,9 +354,9 @@ fn ramp(k: u32) -> [[u16; 256]; 3] {
     r
 }
 
-fn apply_ramp(k: u32) {
-    use windows_sys::Win32::{Graphics::Gdi::*, UI::ColorSystem::SetDeviceGammaRamp};
-    let r = ramp(k);
+/// Calls `f` with a device context of each display on the desktop.
+fn each_display(mut f: impl FnMut(windows_sys::Win32::Graphics::Gdi::HDC)) {
+    use windows_sys::Win32::Graphics::Gdi::*;
     for i in 0.. {
         let mut dd: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
         dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
@@ -369,15 +369,32 @@ fn apply_ramp(k: u32) {
         unsafe {
             let dc = CreateDCW(wide("DISPLAY").as_ptr(), dd.DeviceName.as_ptr(), null(), null());
             if !dc.is_null() {
-                SetDeviceGammaRamp(dc, r.as_ptr() as _);
+                f(dc);
                 DeleteDC(dc);
             }
         }
     }
 }
 
-/// The helper process: re-applies the filter every few seconds (a mode change or sleep resets it) and leaves, with the colours
-/// back, once the setting is off. A second copy exits at once.
+fn apply_ramp(k: u32) {
+    let r = ramp(k);
+    each_display(|dc| unsafe { _ = windows_sys::Win32::UI::ColorSystem::SetDeviceGammaRamp(dc, r.as_ptr() as _) });
+}
+
+/// The ramp each display shows now; zeros for one that cannot be read.
+fn shown_ramps() -> Vec<[[u16; 256]; 3]> {
+    let mut v = vec![];
+    each_display(|dc| unsafe {
+        let mut r = [[0u16; 256]; 3];
+        windows_sys::Win32::UI::ColorSystem::GetDeviceGammaRamp(dc, r.as_mut_ptr() as _);
+        v.push(r);
+    });
+    v
+}
+
+/// The helper process: keeps the filter on and leaves, with the colours back, once the setting is off. A game going fullscreen
+/// or back (Alt+Tab), a mode change or sleep resets the ramps, so they are checked 4 times a second and put back as soon as
+/// they changed; every 3 s anyway, for a display whose ramp cannot be read. A second copy exits at once.
 pub fn night_helper() {
     use windows_sys::Win32::System::Threading::CreateMutexW;
     unsafe {
@@ -386,13 +403,18 @@ pub fn night_helper() {
             return;
         }
     }
+    let (mut on, mut at, mut shown) = (None, std::time::Instant::now(), vec![]);
     loop {
         let k = night_kelvin();
-        apply_ramp(k);
+        if on != Some(k) || at.elapsed() >= Duration::from_secs(3) || shown_ramps() != shown {
+            apply_ramp(k);
+            // what the displays took, not what was asked: a driver may round it
+            (on, at, shown) = (Some(k), std::time::Instant::now(), shown_ramps());
+        }
         if k == 0 {
             return;
         }
-        std::thread::sleep(Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
 

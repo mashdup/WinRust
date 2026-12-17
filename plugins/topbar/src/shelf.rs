@@ -92,7 +92,8 @@ pub(crate) unsafe fn under(pt: POINT) -> bool {
             return false;
         }
         let left = (GetSystemMetrics(SM_CXSCREEN) - s.w) / 2;
-        pt.x >= left && pt.x < left + s.w && pt.y >= GetSystemMetrics(SM_CYSCREEN) - s.h
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        pt.x >= left && pt.x < left + s.w && pt.y >= sh - s.h && pt.y < sh
     })
 }
 

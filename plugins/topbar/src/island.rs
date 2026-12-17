@@ -392,7 +392,7 @@ unsafe fn covered() -> bool {
     let mut r: RECT = zeroed();
     GetWindowRect(fg, &mut r);
     let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
-    let v = IsZoomed(fg) != 0 && r.left <= cx && r.right > cx && r.top <= top_y();
+    let v = IsZoomed(fg) != 0 && r.left <= cx && r.right > cx && r.top <= top_y() && r.bottom > top_y() + sc(16);
     LAST.set(v);
     v
 }

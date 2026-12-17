@@ -6,6 +6,11 @@ Chaque élément indique le niveau de vérification : **tests** (tests unitaires
 
 ## Terminé
 
+### v0.8.5
+
+- **Nouveautés** (*compilé, tests ; jamais exécuté sur un système réel*) : panneau du presse-papiers sur Win+V avec images et épingles (#661) ; thème Oxid « Liquid Glass » (BETA) avec ses réglages (#735, #802) ; recherche dans les fichiers avec `text:` ; page Sécurité dans les Paramètres ; rust-explorer : F3, Alt+D, Maj+glisser, taille d'affichage avec Ctrl+molette, groupes par date en vue icônes, épingles d'accès rapide déplaçables ; Démarrer liste les applications comme celui de Windows ; le réseau par processus du gestionnaire des tâches est activé par défaut.
+- **Corrections** (*compilé, tests ; jamais exécuté sur un système réel*) : la tâche de mise à jour automatique est de nouveau créée (elle ne l'était pas en v0.8.4) ; le bureau ne plante plus au démarrage (#724) ; les mises à jour partielles sont relancées (#648) ; Win et Alt+Tab atteignent les clients de bureau à distance (#778).
+
 ### v0.8.4
 
 - **Corrections issues d’une revue complète** (*tests, analyseurs testés avec des données aléatoires ; non lancé sur un système réel*) : le nettoyeur de disque ne supprime qu’après une réponse comprise ; jonctions de dossiers à la suppression depuis la Corbeille, au nettoyage et au déplacement ; le navigateur ne plante plus sur une couleur invalide ou un CSS très imbriqué.

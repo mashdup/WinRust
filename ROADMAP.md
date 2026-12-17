@@ -6,6 +6,11 @@ Each item says how far it was checked: **tests** (unit tests), **built** (compil
 
 ## Done
 
+### v0.8.5
+
+- **New** (*built, tests; not run on a live system*): a Win+V clipboard panel with images and pins (#661); Oxid, a Liquid Glass theme (BETA), with its own settings (#735, #802); search inside files with `text:`; a Security page in Settings; rust-explorer: F3, Alt+D, Shift+drag, view size with Ctrl+wheel, date groups in the icon view, draggable Quick access pins; Start lists apps like Windows'; per-process network in Task Manager is on by default.
+- **Fixes** (*built, tests; not run on a live system*): the auto-update task is created again (v0.8.4 installed it on no machine); the desktop no longer crashes at start (#724); partial updates are retried (#648); Win and Alt+Tab reach remote desktop clients (#778).
+
 ### v0.8.4
 
 - **Fixes from a full project review** (*tests, fuzzed parsers; not run on a live system*): the disk cleaner deletes only on an answer it understands; folder junctions when emptying the Recycle Bin, cleaning and moving; the browser no longer crashes on a broken colour or deeply nested CSS.

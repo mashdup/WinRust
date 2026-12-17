@@ -486,6 +486,10 @@ fn agg_value(d: &Data, m: Metric) -> f64 {
 }
 
 fn agg_text(d: &Data, m: Metric) -> String {
+    // the network header shows the speed: a share of the link rounds to "0%" for most traffic
+    if m == Metric::Net {
+        return crate::model::fmt_net_ru(d.sample.net.as_ref().map_or(0.0, |n| n.rx + n.tx), d.sample.net.is_some());
+    }
     format!("{:.0}%", agg_value(d, m))
 }
 

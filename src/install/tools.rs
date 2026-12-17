@@ -234,7 +234,14 @@ pub(crate) fn wt_uninstall() -> Result<(), String> {
 }
 
 pub(crate) fn st_install() -> Result<(), String> {
-    tool_install("rust-settings.exe", &st_dir(), Some("WinRust Settings"))
+    let r = tool_install("rust-settings.exe", &st_dir(), Some("WinRust Settings"));
+    // replacing the exe ended the night-light helper (same exe), and the filter then went away for good at the next game or
+    // sleep. Only while it is on: a helper started with the filter off puts neutral colours over a calibrated screen.
+    let exe = st_dir().join("rust-settings.exe");
+    if exe.is_file() && reg_dword(r"HKCU\Software\WinRust\NightLight", "Kelvin").is_some_and(|k| k > 0) {
+        let _ = winrust_common::launch::executable_args(&exe, &["--nightlight"]);
+    }
+    r
 }
 
 pub(crate) fn st_uninstall() -> Result<(), String> {

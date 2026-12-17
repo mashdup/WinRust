@@ -394,7 +394,7 @@ pub(crate) unsafe fn app_under(bar: HWND) -> bool {
                 // a maximized app that fills the screen, or a window snapped to a side (it runs the screen's whole height)
                 return match zoomed_here(w) {
                     Some(_) => fills(w),
-                    None => IsZoomed(w) == 0 && r.top <= sc(2) && r.bottom >= sh && r.bottom <= sh + sc(16),
+                    None => IsZoomed(w) == 0 && r.top >= -sc(16) && r.top <= sc(2) && r.bottom >= sh && r.bottom <= sh + sc(16),
                 };
             }
         }
@@ -432,7 +432,14 @@ pub(crate) unsafe fn tick(hwnd: HWND) {
         GetWindowRect(fg, &mut r);
         GetWindowRect(hwnd, &mut b);
         // a maximized window hangs over its edges by its (invisible) frame: that part does not count
-        let frame = if IsZoomed(fg) != 0 { (-r.left).clamp(0, sc(16)) } else { 0 };
+        let frame = if IsZoomed(fg) != 0 {
+            let mut mi: MONITORINFO = zeroed();
+            mi.cbSize = size_of::<MONITORINFO>() as u32;
+            let mon_left = if GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 { mi.rcMonitor.left } else { 0 };
+            (mon_left - r.left).clamp(0, sc(16))
+        } else {
+            0
+        };
         over = r.bottom - frame > b.top && r.top < b.bottom && r.right > b.left && r.left < b.right;
         at = [r.left, r.top, r.right, r.bottom];
     }
