@@ -23,33 +23,42 @@ pub(super) fn fly_cols(count: usize) -> usize {
     count.clamp(1, 6)
 }
 
-/// (columns, window width, window height) for `count` hidden icons and a measured footer hint width `hint_w`.
-/// Wide enough to show the footer hint without clipping it to "Mid..." / "No ...", and omits the empty icon row when
-/// no icons are hidden (#615).
-pub(super) fn fly_dimensions(count: usize, hint_w: i32, cell: i32, pad: i32, footer_h: i32, text_pad: i32) -> (usize, i32, i32) {
+/// The flyout width for `cols` icon columns: the grid's own width, but at least three cells so a one-icon flyout is
+/// not a sliver (#677). The footer hint wraps inside whatever width this gives instead of dictating it.
+pub(super) fn fly_width(cols: usize, cell: i32, pad: i32) -> i32 {
+    cell * cols.max(3) as i32 + 2 * pad
+}
+
+/// (columns, window width, window height) for `count` hidden icons and a footer hint band `hint_h` tall (already
+/// measured wrapped at the width `fly_width` gives, so the hint stays fully readable on more lines (#677)).
+/// Omits the empty icon row when no icons are hidden (#615).
+pub(super) fn fly_dimensions(count: usize, hint_h: i32, cell: i32, pad: i32) -> (usize, i32, i32) {
     let cols = fly_cols(count);
-    let min_w = hint_w + 2 * text_pad;
+    let w = fly_width(cols, cell, pad);
     if count == 0 {
-        return (cols, min_w.max(cell + 2 * pad), footer_h + pad);
+        return (cols, w, hint_h + pad);
     }
     let rows = count.div_ceil(cols) as i32;
-    let w = (cell * cols as i32 + 2 * pad).max(min_w);
-    let h = cell * rows + 2 * pad + footer_h;
-    (cols, w, h)
+    (cols, w, cell * rows + 2 * pad + hint_h)
 }
 
 /// (columns, window width, window height) for the current number of icons.
 pub(super) fn fly_size() -> (usize, i32, i32) {
     let count = over_idx().len();
-    let hint_w = unsafe {
+    let (cell, pad) = (sc(FCELL), sc(8));
+    let w = fly_width(fly_cols(count), cell, pad);
+    let hint_h = unsafe {
         let dc = CreateCompatibleDC(null_mut());
         let f = tip_font();
-        let w = text_size(dc, f, fly_hint(count == 0)).0;
+        let of = SelectObject(dc, f);
+        let mut r = RECT { left: 0, top: 0, right: w - 2 * sc(10), bottom: 0 };
+        DrawTextW(dc, wide(fly_hint(count == 0)).as_ptr(), -1, &mut r, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK | DT_CALCRECT);
+        SelectObject(dc, of);
         DeleteObject(f);
         DeleteDC(dc);
-        w
+        r.bottom + sc(4) // the wrapped hint plus the gap under the icon grid the painter leaves
     };
-    fly_dimensions(count, hint_w, sc(FCELL), sc(8), sc(26), sc(10))
+    fly_dimensions(count, hint_h, cell, pad)
 }
 
 /// Screen position of the tray overflow for its current size.
@@ -221,12 +230,13 @@ pub(super) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
             if tip.is_empty() {
                 tip = fly_hint(over.is_empty()).into();
             }
+            // the same footer band fly_size measured the hint wrapped into: below the icon grid (plus its pad gap), above the bottom pad (#677)
             let mut tr = if over.is_empty() {
                 RECT { left: sc(10), top: sc(4), right: r.right - sc(10), bottom: r.bottom - sc(4) }
             } else {
-                RECT { left: sc(10), top: r.bottom - sc(26), right: r.right - sc(10), bottom: r.bottom - sc(4) }
+                RECT { left: sc(10), top: sc(8) + over.len().div_ceil(cols) as i32 * sc(FCELL) + sc(8), right: r.right - sc(10), bottom: r.bottom - sc(4) }
             };
-            DrawTextW(dc, wide(&tip).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER);
+            DrawTextW(dc, wide(&tip).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK);
             SelectObject(dc, of);
             DeleteObject(f);
             BitBlt(wdc, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);

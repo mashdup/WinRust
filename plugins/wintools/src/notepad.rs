@@ -382,10 +382,73 @@ fn save(ask: bool) -> bool {
     true
 }
 
+/// A path as it is compared: Windows file names ignore case, and `/`, `\\?\` and a trailing slash change nothing.
+fn norm_key(s: &str) -> String {
+    let s = s.replace('/', "\\");
+    let s = match s.strip_prefix("\\\\?\\UNC\\") {
+        Some(rest) => format!("\\\\{rest}"),
+        None => s.strip_prefix("\\\\?\\").unwrap_or(&s).to_string(),
+    };
+    s.trim_end_matches('\\').to_lowercase()
+}
+
+/// Made absolute (and spelled as the disk spells it, when the file exists) before it is compared.
+fn same_key(p: &Path) -> String {
+    norm_key(&std::fs::canonicalize(p).or_else(|_| std::path::absolute(p)).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy())
+}
+
+/// The tab of this window that has `p` open.
+fn tab_of(p: &Path) -> Option<usize> {
+    let key = same_key(p);
+    DOCS.with_borrow(|d| d.iter().position(|d| d.path.as_deref().is_some_and(|q| same_key(q) == key)))
+}
+
+/// WM_COPYDATA's dwData: "open this file" from a notepad that was just started (#685).
+const OPEN_MAGIC: usize = 0x5752_4E50;
+const WM_SHOW_ME: u32 = WM_APP + 21; // posted to ourselves: come to the front after the sender got its answer
+
+/// Another notepad window asks whether `p` is open here: switch to its tab and come forward (1), or say no (0).
+fn open_request(h: HWND, lp: LPARAM) -> LRESULT {
+    let c = unsafe { &*(lp as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT) };
+    if c.dwData != OPEN_MAGIC || c.lpData.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(c.lpData as *const u8, c.cbData as usize) };
+    let u: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    let Some(i) = tab_of(Path::new(&from_w(&u))) else { return 0 };
+    switch(i);
+    unsafe { PostMessageW(h, WM_SHOW_ME, 0, 0) };
+    1
+}
+
+/// Asks the running notepad windows whether one has `p` open (in any tab). true = it does and has come forward.
+fn hand_over(p: &Path) -> bool {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    let text = w(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy());
+    let class = w("wintools-notepad");
+    let mut prev: HWND = std::ptr::null_mut();
+    loop {
+        unsafe {
+            prev = FindWindowExW(std::ptr::null_mut(), prev, class.as_ptr(), std::ptr::null());
+            if prev.is_null() {
+                return false;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(prev, &mut pid);
+            AllowSetForegroundWindow(pid);
+            let c = COPYDATASTRUCT { dwData: OPEN_MAGIC, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
+            let mut r = 0usize;
+            if SendMessageTimeoutW(prev, WM_COPYDATA, 0, &c as *const _ as isize, SMTO_ABORTIFHUNG, 2000, &mut r) != 0 && r == 1 {
+                return true;
+            }
+        }
+    }
+}
+
 /// Into the current tab when it is new and untouched, else into a new one.
 fn open(p: PathBuf) {
     let main = main_h();
-    if let Some(i) = DOCS.with_borrow(|d| d.iter().position(|d| d.path.as_ref() == Some(&p))) {
+    if let Some(i) = tab_of(&p) {
         return switch(i);
     }
     let read = std::fs::metadata(&p).and_then(|m| if m.len() > MAX { Err(std::io::Error::other("> 50 MB")) } else { std::fs::read(&p) });
@@ -634,6 +697,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
         }
         WM_COMMAND => command(wp & 0xffff),
+        WM_COPYDATA => return open_request(h, lp),
+        WM_SHOW_ME => winrust_common::fg::force_restore(h),
         WM_DROPFILES => {
             let mut b = vec![0u16; 32768];
             let drop = wp as HDROP;
@@ -653,6 +718,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
 }
 
 pub fn run(path: Option<PathBuf>) {
+    // the file is already open in a running notepad: that window comes forward on its tab, no second copy of it (#685)
+    if path.as_deref().is_some_and(hand_over) {
+        return;
+    }
     unsafe { LoadLibraryW(w("Msftedit.dll").as_ptr()) };
     let h = window("wintools-notepad", "", 860, 600, proc, MAIN, 0);
     new_tab();
@@ -683,6 +752,25 @@ mod tests {
             assert_eq!(decode(&b), Some(("a\r\nб".to_string(), e)));
         }
         assert_eq!(decode(&[0x4d, 0x5a, 0, 0]), None);
+    }
+
+    #[test]
+    fn paths_compare_without_case_slash_prefix_and_trailing_slash() {
+        assert_eq!(norm_key(r"C:\Users\Bob\Notes.TXT"), norm_key("c:/users/bob/notes.txt"));
+        assert_eq!(norm_key(r"\\?\C:\a\b.txt"), norm_key(r"c:\A\B.txt"));
+        assert_eq!(norm_key(r"\\?\UNC\srv\share\f.txt"), norm_key(r"\\SRV\Share\F.txt"));
+        assert_ne!(norm_key(r"C:\a\b.txt"), norm_key(r"C:\a\bb.txt"));
+    }
+
+    #[test]
+    fn one_file_has_one_key_however_it_is_spelled() {
+        let p = std::env::temp_dir().join(format!("wr-notepad-key-{}.txt", std::process::id()));
+        std::fs::write(&p, "x").unwrap();
+        let upper = PathBuf::from(p.to_string_lossy().to_uppercase());
+        assert_eq!(same_key(&p), same_key(&upper));
+        assert_eq!(same_key(&p), same_key(&p.parent().unwrap().join(".").join(p.file_name().unwrap())));
+        let _ = std::fs::remove_file(&p);
+        assert_ne!(same_key(&p), same_key(&p.with_extension("md")));
     }
 
     #[test]

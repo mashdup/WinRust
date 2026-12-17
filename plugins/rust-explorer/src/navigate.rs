@@ -50,6 +50,44 @@ pub(super) fn icon_of(p: &PathBuf, dir: bool) -> i32 {
     fi.iIcon
 }
 
+fn apply_row_icon(st: &mut State, dir: &std::path::Path, i: usize, name: &str, is_dir: bool, icon: i32) {
+    if st.dir != dir { return; }
+    if let Some(r) = st.rows.get_mut(i).filter(|r| r.name == name && r.dir == is_dir && r.icon < 0) {
+        r.icon = icon;
+    }
+}
+
+/// Writes a resolved icon index back to row `i` only if the folder and row identity still match (#722).
+pub(super) fn store_row_icon(dir: &std::path::Path, i: usize, name: &str, is_dir: bool, icon: i32) {
+    ST.with(|c| if let Ok(mut st) = c.try_borrow_mut() {
+        apply_row_icon(&mut st, dir, i, name, is_dir, icon);
+    });
+}
+
+fn row_icon_with(cell: &RefCell<State>, i: usize, resolve: impl FnOnce(&PathBuf, bool) -> i32) -> i32 {
+    let snap = cell.try_borrow().ok().and_then(|st| {
+        let r = st.rows.get(i)?;
+        if r.hdr { return Some(Err(I_IMAGENONE)); }
+        if r.icon >= 0 { return Some(Err(r.icon)); }
+        Some(Ok((st.dir.clone(), r.name.clone(), r.dir)))
+    });
+    let (dir, name, is_dir) = match snap {
+        Some(Ok(v)) => v,
+        Some(Err(idx)) => return idx,
+        None => return -1,
+    };
+    let idx = resolve(&dir.join(&name), is_dir);
+    if let Ok(mut st) = cell.try_borrow_mut() {
+        apply_row_icon(&mut st, &dir, i, &name, is_dir, idx);
+    }
+    idx
+}
+
+/// Returns the cached system icon index for row `i`, resolving it outside `ST`'s borrow so Shell COM re-entrancy cannot panic (#722).
+pub(super) fn row_icon(i: usize) -> i32 {
+    ST.with(|c| row_icon_with(c, i, icon_of))
+}
+
 /// The tabs are painted by the chrome window from State.tabs: "setting a tab's text" is just a repaint.
 pub(super) fn tab_text(tab: HWND, _i: usize, _text: &str, _insert: bool) {
     if !tab.is_null() { unsafe { InvalidateRect(tab, ptr::null(), 0) }; }
@@ -157,4 +195,100 @@ pub(super) fn toggle_view(h: HWND) {
     let on = ST.with_borrow_mut(|st| { st.thumbs = !st.thumbs; st.thumbs });
     THUMBS.store(on, Relaxed);
     reload(h); // picks the view's list (details, plain icons or the date-grouped icon list) and lays it out
+}
+
+/// Thumbnails (true) or details, whichever is not showing yet.
+pub(super) fn set_thumbs(h: HWND, on: bool) { if ST.with_borrow(|st| st.thumbs) != on { toggle_view(h); } }
+
+/// The thumbnail view at `size` logical pixels (one of THUMB_SIZES), remembered for the next windows.
+pub(super) fn set_thumb_size(h: HWND, size: i32) {
+    let f = thumb_size_file();
+    if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); }
+    let _ = fs::write(&f, size.to_string());
+    let (px, on, himl, ghiml) = ST.with_borrow(|st| (ui::sc(size), st.thumbs, st.himl, st.ghiml));
+    if px != thumb() {
+        THUMB_PX.store(px, Relaxed);
+        unsafe {
+            // resizing empties both lists: the details view's and the date-grouped one's (taller, see pad_group)
+            ImageList_SetIconSize(himl as _, px, px);
+            if ghiml != 0 { ImageList_SetIconSize(ghiml as _, px, px + ui::sc(GROUP_HEAD_PAD)); }
+        }
+        if on { reload(h); } // the pictures again, at the new size, spaced anew
+    }
+    if !on { toggle_view(h); }
+}
+
+/// Wheel `delta` on top of the `rest` of earlier ones -> (whole notches of 120, new rest). Fine wheels and touchpads send
+/// parts of a notch; turning the other way starts again from zero.
+pub(super) fn wheel_steps(rest: i32, delta: i32) -> (i32, i32) {
+    let sum = if rest.signum() == delta.signum() { rest + delta } else { delta };
+    (sum / 120, sum % 120)
+}
+
+/// Ctrl+wheel over the icons, as in Explorer: away from you is bigger. The desktop steps through its sizes; a folder goes
+/// from details to the smallest thumbnails and then through their sizes, and back.
+pub(super) fn zoom(h: HWND, delta: i32) {
+    static REST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    let (steps, rest) = wheel_steps(REST.load(Relaxed), delta);
+    REST.store(rest, Relaxed);
+    if steps == 0 { return; }
+    if !desk() {
+        if this_pc(&cur_dir()) && !ui::searching() { return; } // This PC has no thumbnail view, as with Ctrl+M
+        let on = ST.with_borrow(|st| st.thumbs);
+        let last = THUMB_SIZES.len() as i32 - 1;
+        // -1 = details; otherwise the nearest size step to what is shown now
+        let level = if on { THUMB_SIZES.iter().position(|&s| ui::sc(s) >= thumb()).map_or(last, |i| i as i32) } else { -1 };
+        let next = (level + steps).clamp(-1, last);
+        if next == level { return; }
+        if next < 0 { return set_thumbs(h, false); }
+        return set_thumb_size(h, THUMB_SIZES[next as usize]);
+    }
+    let size = (0..steps.unsigned_abs()).fold(desktop_scale(), |s, _| desktop_size_step(s, steps > 0));
+    if size != desktop_scale() { set_desktop_scale(size); reload(h); }
+}
+
+#[cfg(test)]
+mod icon_reentrancy_tests {
+    use super::*;
+
+    fn sample_state(dir: &str, names: &[&str]) -> RefCell<State> {
+        RefCell::new(State {
+            list: ptr::null_mut(), main_list: ptr::null_mut(), glist: ptr::null_mut(), grouped_icons: false, collapsed: 0, hidden: Default::default(), ghiml: 0, tab: ptr::null_mut(), edit: ptr::null_mut(),
+            dir: PathBuf::from(dir), labels: vec![],
+            rows: names.iter().map(|&n| Row { name: n.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false, grp: -1 }).collect(),
+            thumbs: false, himl: 0, tabs: vec![], active: 0, hist: Hist::default(),
+        })
+    }
+
+    #[test]
+    fn row_icon_drops_borrow_before_resolving() {
+        let cell = sample_state(r"C:\Desktop", &["app.lnk"]);
+        let idx = row_icon_with(&cell, 0, |_, _| {
+            // Simulates a Shell COM message pump re-entering the window proc and borrowing ST mutably.
+            assert_eq!(cell.borrow_mut().rows.len(), 1);
+            42
+        });
+        assert_eq!(idx, 42);
+        assert_eq!(cell.borrow().rows[0].icon, 42);
+        // Subsequent lookup hits cache without invoking resolve again.
+        assert_eq!(row_icon_with(&cell, 0, |_, _| panic!("must use cached icon")), 42);
+    }
+
+    #[test]
+    fn row_icon_ignores_stale_write_after_reentrant_reload() {
+        let cell = sample_state(r"C:\Desktop", &["old.lnk"]);
+        let idx = row_icon_with(&cell, 0, |_, _| {
+            cell.borrow_mut().rows[0].name = "new.lnk".into();
+            7
+        });
+        assert_eq!(idx, 7);
+        assert_eq!(cell.borrow().rows[0].icon, -1, "renamed/replaced row must not get stale icon");
+
+        let moved = sample_state(r"C:\Desktop", &["app.lnk"]);
+        row_icon_with(&moved, 0, |_, _| {
+            moved.borrow_mut().dir = PathBuf::from(r"C:\Other");
+            9
+        });
+        assert_eq!(moved.borrow().rows[0].icon, -1, "different folder must not get stale icon");
+    }
 }

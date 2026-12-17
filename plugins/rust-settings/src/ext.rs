@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     Foundation::*,
     NetworkManagement::Rras::*,
     Networking::WinInet::{INTERNET_OPTION_REFRESH, INTERNET_OPTION_SETTINGS_CHANGED, InternetSetOptionW},
-    System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+    System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
 };
 
 fn utf16(s: &[u16]) -> String {
@@ -169,6 +169,11 @@ pub fn hang_up(name: &str) -> bool {
 /// u64::MAX: not measured yet.
 pub static TEMP_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 
+const BIN_UNSET: u64 = u64::MAX;
+const BIN_BUSY: u64 = u64::MAX - 1;
+/// BIN_UNSET: not measured yet; BIN_BUSY: query in flight off the UI thread (#720).
+pub static BIN_BYTES: AtomicU64 = AtomicU64::new(BIN_UNSET);
+
 fn old_enough(m: &std::fs::Metadata, min_age: Duration) -> bool {
     m.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|a| a >= min_age)
 }
@@ -232,9 +237,13 @@ pub fn clean_temp(done: impl FnOnce(String) + Send + 'static) {
     });
 }
 
+fn measuring_text() -> String {
+    t!("считаю…", "measuring…", ja: "測定中…", pt: "medindo…", zh: "正在计算…", es: "midiendo…", de: "wird gemessen …", fr: "mesure…", tr: "ölçülüyor…", tw: "正在計算…").into()
+}
+
 pub fn temp_text() -> String {
     match TEMP_BYTES.load(Relaxed) {
-        u64::MAX => t!("считаю…", "measuring…", ja: "測定中…", pt: "medindo…", zh: "正在计算…", es: "midiendo…", de: "wird gemessen …", fr: "mesure…", tr: "ölçülüyor…", tw: "正在計算…").into(),
+        u64::MAX => measuring_text(),
         b => crate::power::size(b),
     }
 }
@@ -247,10 +256,47 @@ pub fn bin_bytes() -> u64 {
     if unsafe { SHQueryRecycleBinW(null(), &mut i) } == 0 { i.i64Size.max(0) as u64 } else { 0 }
 }
 
+fn begin_bin(slot: &AtomicU64) -> bool {
+    slot.compare_exchange(BIN_UNSET, BIN_BUSY, Relaxed, Relaxed).is_ok()
+}
+
+fn finish_bin(slot: &AtomicU64, bytes: u64) -> bool {
+    slot.compare_exchange(BIN_BUSY, bytes.min(BIN_BUSY - 1), Relaxed, Relaxed).is_ok()
+}
+
+/// Measures the recycle bin in a thread: SHQueryRecycleBinW walks every drive and can stall on an empty card reader (#720).
+/// Starts at most one query; a stale result is dropped if `empty_bin` cleared the bin meanwhile.
+pub fn measure_bin(done: impl FnOnce() + Send + 'static) {
+    if !begin_bin(&BIN_BYTES) {
+        return;
+    }
+    std::thread::spawn(move || {
+        if finish_bin(&BIN_BYTES, bin_bytes()) {
+            done();
+        }
+    });
+}
+
+fn format_bin(raw: u64) -> String {
+    match raw {
+        BIN_UNSET | BIN_BUSY => measuring_text(),
+        0 => t!("пуста", "empty", ja: "空", pt: "vazia", zh: "空", es: "vacía", de: "leer", fr: "vide", tr: "boş", tw: "空白").into(),
+        b => crate::power::size(b),
+    }
+}
+
+pub fn bin_text() -> String {
+    format_bin(BIN_BYTES.load(Relaxed))
+}
+
 /// Empties the recycle bin; Windows asks for the confirmation itself. Returns false when it was refused or cancelled.
 pub fn empty_bin(hwnd: HWND) -> bool {
     use windows_sys::Win32::UI::Shell::*;
-    unsafe { SHEmptyRecycleBinW(hwnd, null(), SHERB_NOSOUND) == 0 }
+    let ok = unsafe { SHEmptyRecycleBinW(hwnd, null(), SHERB_NOSOUND) == 0 };
+    if ok {
+        BIN_BYTES.store(0, Relaxed);
+    }
+    ok
 }
 
 // ---- night light ----
@@ -359,6 +405,97 @@ pub struct App {
     pub uninstall: String,
     pub date: String, // "YYYYMMDD", empty when the program did not say
     pub kb: u32,
+    /// (file, index) of the program's icon, as Windows' own list finds it; None: the generic program icon.
+    pub icon: Option<(String, i32)>,
+}
+
+/// `%NAME%` replaced by the environment variable; an unknown one is left as it is.
+fn expand(s: &str) -> String {
+    let (mut out, mut rest) = (String::new(), s);
+    while let Some(a) = rest.find('%') {
+        let Some(b) = rest[a + 1..].find('%') else { break };
+        let name = &rest[a + 1..a + 1 + b];
+        match std::env::var(name) {
+            Ok(v) if !name.is_empty() => {
+                out.push_str(&rest[..a]);
+                out.push_str(&v);
+            }
+            _ => out.push_str(&rest[..a + 2 + b]),
+        }
+        rest = &rest[a + 2 + b..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// "path,index" split at a trailing integer; a comma inside a folder name is no index.
+fn split_index(s: &str) -> (&str, &str) {
+    match s.rsplit_once(',') {
+        Some((p, i)) if i.trim().parse::<i32>().is_ok() => (p, i),
+        _ => (s, ""),
+    }
+}
+
+/// A DisplayIcon or ProductIcon value: a path, quoted or not, optionally followed by ",index" (negative: a resource id),
+/// also written with the index inside the quotes.
+pub fn icon_spec(s: &str) -> Option<(String, i32)> {
+    let s = s.trim();
+    let (path, rest) = if let Some(q) = s.strip_prefix('"') {
+        let end = q.find('"')?;
+        let after = q[end + 1..].trim().trim_start_matches(',');
+        if after.trim().is_empty() { split_index(&q[..end]) } else { (&q[..end], after) }
+    } else {
+        split_index(s)
+    };
+    let index = rest.trim().parse().unwrap_or(0);
+    let path = expand(path.trim());
+    (!path.is_empty()).then_some((path, index))
+}
+
+/// The exe an uninstall command starts, unless it is a generic host (msiexec, rundll32 ...) whose icon says nothing.
+pub fn uninstaller_exe(cmd: &str) -> Option<String> {
+    let c = cmd.trim();
+    let exe = if let Some(q) = c.strip_prefix('"') {
+        &q[..q.find('"')?]
+    } else {
+        &c[..c.to_ascii_lowercase().find(".exe")? + 4]
+    };
+    let name = Path::new(exe).file_name()?.to_string_lossy().to_ascii_lowercase();
+    if ["msiexec.exe", "rundll32.exe", "cmd.exe", "powershell.exe", "wscript.exe", "cscript.exe"].contains(&name.as_str()) {
+        return None;
+    }
+    Some(expand(exe))
+}
+
+/// Windows Installer's packed form of a product code ({GUID}): the key name under Installer\Products.
+pub fn packed_guid(code: &str) -> Option<String> {
+    let h: Vec<char> = code.trim_start_matches('{').trim_end_matches('}').chars().filter(|&c| c != '-').collect();
+    if h.len() != 32 || !h.iter().all(char::is_ascii_hexdigit) || code.len() != 38 {
+        return None;
+    }
+    let mut s: String = [0..8, 8..12, 12..16].into_iter().flat_map(|r| h[r].iter().rev().copied().collect::<Vec<_>>()).collect();
+    for i in (16..32).step_by(2) {
+        s.push(h[i + 1]);
+        s.push(h[i]);
+    }
+    Some(s.to_ascii_uppercase())
+}
+
+/// The icon Windows' list shows: DisplayIcon, else the icon an MSI package registered, else the uninstaller's own.
+fn app_icon(root: HKEY, key: &str, sub: &str, cmd: &str) -> Option<(String, i32)> {
+    let msi = || {
+        let p = packed_guid(sub)?;
+        sys::string_long(HKEY_LOCAL_MACHINE, &format!(r"SOFTWARE\Classes\Installer\Products\{p}"), "ProductIcon")
+            .or_else(|| sys::string_long(HKEY_CURRENT_USER, &format!(r"Software\Microsoft\Installer\Products\{p}"), "ProductIcon"))
+    };
+    // a source whose file is missing gives way to the next one; network paths are skipped, so that drawing the list
+    // never waits for a share that is offline
+    let usable = |(f, i): (String, i32)| (!f.starts_with(r"\\") && Path::new(&f).is_file()).then_some((f, i));
+    sys::string_long(root, key, "DisplayIcon")
+        .and_then(|s| icon_spec(&s))
+        .and_then(usable)
+        .or_else(|| msi().and_then(|s| icon_spec(&s)).and_then(usable))
+        .or_else(|| uninstaller_exe(cmd).map(|e| (e, 0)).and_then(usable))
 }
 
 /// The programs of the classic list (HKLM 64/32-bit and HKCU), by name; components and updates are left out.
@@ -375,7 +512,8 @@ pub fn programs() -> Vec<App> {
                 continue;
             }
             if !out.iter().any(|a| a.name == name) {
-                out.push(App { date: sys::string(root, &key, "InstallDate").unwrap_or_default(), kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0), version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(), name, uninstall: cmd });
+                let icon = app_icon(root, &key, &sub, &cmd);
+                out.push(App { date: sys::string(root, &key, "InstallDate").unwrap_or_default(), kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0), version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(), name, uninstall: cmd, icon });
             }
         }
     }
@@ -436,6 +574,36 @@ mod tests {
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
         std::fs::remove_dir(&d).unwrap();
     }
+
+    #[test]
+    fn program_icons_are_read_like_windows_list() {
+        let s = |p: &str, i| Some((p.to_string(), i));
+        assert_eq!(icon_spec(r"C:\Apps\a.exe"), s(r"C:\Apps\a.exe", 0));
+        assert_eq!(icon_spec(r"C:\Apps\a.exe,3"), s(r"C:\Apps\a.exe", 3));
+        assert_eq!(icon_spec(r#""C:\Program Files\b\b.exe",-101"#), s(r"C:\Program Files\b\b.exe", -101));
+        assert_eq!(icon_spec(r#""C:\Program Files\b\b.ico""#), s(r"C:\Program Files\b\b.ico", 0));
+        assert_eq!(icon_spec(r"C:\a,b\c.ico"), s(r"C:\a,b\c.ico", 0)); // a comma in a folder name is no index
+        assert_eq!(icon_spec(r"%RS_ICON_TEST_UNSET%\x.ico"), s(r"%RS_ICON_TEST_UNSET%\x.ico", 0));
+        assert_eq!(icon_spec(r#""C:\Apps\a.exe,2""#), s(r"C:\Apps\a.exe", 2)); // the index inside the quotes
+        assert_eq!(icon_spec("  "), None);
+        assert!(!expand("%SystemRoot%").contains('%'));
+    }
+
+    #[test]
+    fn the_uninstaller_icon_is_used_only_for_its_own_exe() {
+        assert_eq!(uninstaller_exe(r#""C:\Program Files\EqualizerAPO\Uninstall.exe""#).as_deref(), Some(r"C:\Program Files\EqualizerAPO\Uninstall.exe"));
+        assert_eq!(uninstaller_exe(r"C:\Apps\x\unins000.EXE /SILENT").as_deref(), Some(r"C:\Apps\x\unins000.EXE"));
+        assert_eq!(uninstaller_exe("MsiExec.exe /X{1D8E6291-B0D5-35EC-8441-6616F567A0F7}"), None);
+        assert_eq!(uninstaller_exe(r"rundll32.exe C:\x.dll,Uninstall"), None);
+        assert_eq!(uninstaller_exe("uninstall"), None);
+    }
+
+    #[test]
+    fn msi_product_codes_pack_like_windows_installer() {
+        assert_eq!(packed_guid("{90120000-0030-0000-0000-0000000FF1CE}").as_deref(), Some("00002109030000000000000000F01FEC"));
+        assert_eq!(packed_guid("WinRust"), None);
+        assert_eq!(packed_guid("{90120000-0030-0000-0000-0000000FF1C}"), None);
+    }
 }
 
 #[cfg(test)]
@@ -449,5 +617,36 @@ mod live {
         println!("proxy: {} | pac: {}", proxy_text(), pac_text());
         println!("programs: {}", programs().len());
         println!("bin: {} bytes, night: {}", bin_bytes(), night_text());
+    }
+}
+
+#[cfg(test)]
+mod bin_tests {
+    use super::*;
+
+    #[test]
+    fn measure_runs_once_and_does_not_overwrite_emptied_bin() {
+        let slot = AtomicU64::new(BIN_UNSET);
+        assert!(begin_bin(&slot));
+        assert!(!begin_bin(&slot), "already measuring");
+        assert!(finish_bin(&slot, 4096));
+        assert_eq!(slot.load(Relaxed), 4096);
+        assert!(!begin_bin(&slot), "already cached");
+
+        // emptying while a slow query is in flight wins over the stale result
+        let raced = AtomicU64::new(BIN_UNSET);
+        assert!(begin_bin(&raced));
+        raced.store(0, Relaxed);
+        assert!(!finish_bin(&raced, 999_999));
+        assert_eq!(raced.load(Relaxed), 0);
+        assert!(!begin_bin(&raced), "emptied bin stays cached at 0");
+    }
+
+    #[test]
+    fn bin_label_matches_sentinel_and_size_states() {
+        assert_eq!(format_bin(BIN_UNSET), "считаю…");
+        assert_eq!(format_bin(BIN_BUSY), "считаю…");
+        assert_eq!(format_bin(0), "пуста");
+        assert_eq!(format_bin(2048), crate::power::size(2048));
     }
 }

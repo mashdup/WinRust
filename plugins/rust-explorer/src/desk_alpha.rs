@@ -52,7 +52,7 @@ struct CachedLabel { gp: *mut GpBitmap, w: i32, h: i32, text_h: i32, pad: i32, _
 impl Drop for CachedLabel { fn drop(&mut self) { if !self.gp.is_null() { unsafe { GdipDisposeImage(self.gp as *mut GpImage); } } } }
 
 #[derive(Clone)]
-struct ItemLayout { idx: usize, name: String, sys_idx: i32, cx: i32, iy: i32, lbl_top: i32, max_lbl_w: i32, tile: RECT, sel: bool, drop_lit: bool }
+struct ItemLayout { idx: usize, name: String, sys_idx: i32, cx: i32, iy: i32, lbl_top: i32, max_lbl_w: i32, tile: RECT, sel: bool, drop_lit: bool, clip: u8 }
 
 #[derive(Default)]
 struct DeskState {
@@ -73,6 +73,8 @@ thread_local! {
     static ATTACHED: Cell<bool> = const { Cell::new(false) };
     static LIVE_MODE: Cell<bool> = const { Cell::new(false) };
     static RENDERING: Cell<bool> = const { Cell::new(false) };
+    static RERENDER: Cell<bool> = const { Cell::new(false) };
+    static SURFACE_DIRTY: Cell<bool> = const { Cell::new(false) };
     static SUPPRESS_POST: Cell<bool> = const { Cell::new(false) };
     static STATE: RefCell<DeskState> = RefCell::new(DeskState { hot: -1, ..Default::default() });
     static SURFACE: RefCell<Surface> = RefCell::new(Surface::default());
@@ -290,12 +292,21 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.left == y.left && x.top == y.top && x.right == y.right && x.bottom == y.bottom)
 }
 
+fn mark_surface_dirty() {
+    SURFACE_DIRTY.set(true);
+    SURFACE.with(|s| if let Ok(mut s) = s.try_borrow_mut() { s.ready = false; });
+}
+
+fn surface_is_ready() -> bool {
+    !SURFACE_DIRTY.get() && SURFACE.with(|s| s.try_borrow().is_ok_and(|s| s.ready))
+}
+
 pub unsafe fn set_live(h: HWND, list: HWND, active: bool, cutouts: Vec<RECT>) {
     let was = LIVE_MODE.get();
     let changed = STATE.with_borrow_mut(|s| { let ch = was != active || !rects_eq(&s.cutouts, &cutouts); s.cutouts = cutouts; s.pending = false; ch });
     LIVE_MODE.set(active);
     if !changed { return; }
-    SURFACE.with_borrow_mut(|s| s.ready = false);
+    mark_surface_dirty();
     let ex = GetWindowLongPtrW(list, GWL_EXSTYLE);
     if active {
         if !was {
@@ -310,7 +321,7 @@ pub unsafe fn set_live(h: HWND, list: HWND, active: bool, cutouts: Vec<RECT>) {
     }
 }
 
-pub unsafe fn invalidate_wallpaper(list: HWND) { SURFACE.with_borrow_mut(|s| s.ready = false); request_render(list); }
+pub unsafe fn invalidate_wallpaper(list: HWND) { mark_surface_dirty(); request_render(list); }
 
 pub unsafe fn request_render(list: HWND) {
     if list.is_null() || !ATTACHED.get() || SUPPRESS_POST.get() { return; }
@@ -336,11 +347,35 @@ struct RenderGuard;
 impl Drop for RenderGuard { fn drop(&mut self) { RENDERING.set(false); } }
 
 unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
-    let rows_snap: Vec<(String, i32)> = ST.with(|c| {
-        let Ok(mut st) = c.try_borrow_mut() else { return vec![] };
-        let crate::State { dir, rows, .. } = &mut *st;
-        rows.iter_mut().map(|r| { if r.icon < 0 && !r.hdr { r.icon = crate::icon_of(&dir.join(&r.name), r.dir); } (shown_name(&r.name, true), r.icon) }).collect()
-    });
+    // Snapshot without holding ST across icon_of: SHGetFileInfoW can pump COM messages on .lnk shortcuts (#722).
+    let Some((dir, mut rows_snap)) = ST.with(|c| {
+        let Ok(st) = c.try_borrow() else { return None };
+        let snap: Vec<(String, String, bool, bool, i32)> = st.rows.iter().map(|r| (r.name.clone(), shown_name(&r.name, true), r.dir, r.hdr, r.icon)).collect();
+        Some((st.dir.clone(), snap))
+    }) else { RERENDER.set(true); return; };
+    let mut resolved = false;
+    for (raw_name, _, is_dir, hdr, icon) in &mut rows_snap {
+        if *icon < 0 && !*hdr {
+            *icon = crate::icon_of(&dir.join(raw_name.as_str()), *is_dir);
+            resolved = true;
+        }
+    }
+    if resolved {
+        let drifted = ST.with(|c| match c.try_borrow_mut() {
+            Ok(mut st) if st.dir == dir => {
+                for (i, (raw_name, _, is_dir, _, icon)) in rows_snap.iter().enumerate() {
+                    if *icon >= 0 {
+                        if let Some(r) = st.rows.get_mut(i).filter(|r| r.name == *raw_name && r.dir == *is_dir && r.icon < 0) {
+                            r.icon = *icon;
+                        }
+                    }
+                }
+                st.rows.len() != rows_snap.len()
+            }
+            _ => true,
+        });
+        if drifted { RERENDER.set(true); }
+    }
     let font_px = label_font_px();
     let icon_px = ui::sc(crate::desk_metrics::desktop_metrics(crate::desktop_scale()).0).max(1);
     let sp = put(list, LVM_GETITEMSPACING, 0, 0) as u32;
@@ -362,10 +397,11 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
         let (sel, drop_lit) = ((st_bits & LVIS_SELECTED) != 0, (st_bits & LVIS_DROPHILITED) != 0);
         let (_, tw, _) = compute_tile_rect(cx, iy, icon_px, cell_w, cell_h, 20, pad_top, gap, pad_bot, cw, ch);
         let max_lbl_w = (tw - pad_x * 2).max(24);
-        let (ref name, sys_idx) = rows_snap[i];
+        let (ref raw, ref name, _, hdr, sys_idx) = rows_snap[i];
+        let clip = if hdr || !crate::clipcue::any() { crate::clipcue::NONE } else { crate::clipcue::state(&dir.join(raw.as_str())) };
         let text_h = ensure_label(name, max_lbl_w, font_px, if sel { 3 } else { 2 }).map_or((font_px * 1.4).ceil() as i32, |v| v.3);
         let (tile, _, lbl_top) = compute_tile_rect(cx, iy, icon_px, cell_w, cell_h, text_h, pad_top, gap, pad_bot, cw, ch);
-        items.push(ItemLayout { idx: i, name: name.clone(), sys_idx, cx, iy, lbl_top, max_lbl_w, tile, sel, drop_lit });
+        items.push(ItemLayout { idx: i, name: name.clone(), sys_idx, cx, iy, lbl_top, max_lbl_w, tile, sel, drop_lit, clip });
     }
     STATE.with_borrow_mut(|s| { s.items = items; s.icon_px = icon_px; s.font_px = font_px; s.cw = cw; s.ch = ch; });
 }
@@ -400,13 +436,25 @@ unsafe fn fill_bg_dirty(surf: &mut Surface, dirty: RECT, live: bool, cutouts: &[
     }
 }
 
+/// An icon at half strength (a cut file waiting to be pasted).
+unsafe fn draw_faded(g: *mut GpGraphics, gp: *mut GpBitmap, x: i32, y: i32, px: i32) {
+    let mut ia: *mut GpImageAttributes = ptr::null_mut();
+    if GdipCreateImageAttributes(&mut ia) != 0 || ia.is_null() { return; }
+    let cm = ColorMatrix { m: [1.0,0.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0,0.0, 0.0,0.0,1.0,0.0,0.0, 0.0,0.0,0.0,0.5,0.0, 0.0,0.0,0.0,0.0,1.0] };
+    GdipSetImageAttributesColorMatrix(ia, ColorAdjustTypeBitmap, 1, &cm, ptr::null(), ColorMatrixFlagsDefault);
+    GdipDrawImageRectRectI(g, gp as *mut GpImage, x, y, px, px, 0, 0, px, px, UnitPixel, ia, 0, ptr::null_mut());
+    GdipDisposeImageAttributes(ia);
+}
+
 unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>) {
-    if list.is_null() || IsWindowVisible(list) == 0 || RENDERING.replace(true) { return; }
+    if list.is_null() || IsWindowVisible(list) == 0 { return; }
+    if RENDERING.replace(true) { RERENDER.set(true); return; }
+    {
     let _guard = RenderGuard;
     let mut cr: RECT = std::mem::zeroed();
     if GetClientRect(list, &mut cr) == 0 || cr.right <= 0 || cr.bottom <= 0 { return; }
     let (cw, ch) = (cr.right, cr.bottom);
-    let need_full = dirty_opt.is_none() || SURFACE.with_borrow(|s| !s.ready || s.w != cw || s.h != ch) || STATE.with_borrow(|s| s.cw != cw || s.ch != ch);
+    let need_full = dirty_opt.is_none() || SURFACE_DIRTY.get() || !SURFACE.with(|s| s.try_borrow().is_ok_and(|s| s.ready && s.w == cw && s.h == ch)) || STATE.with_borrow(|s| s.cw != cw || s.ch != ch);
     if need_full { refresh_layout(list, cw, ch); }
 
     let live = LIVE_MODE.get();
@@ -427,12 +475,25 @@ unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>
         (s.items.clone(), s.cutouts.clone(), s.hot, s.marquee, s.drag_ghost, s.icon_px.max(1), s.font_px.max(10.0))
     });
     let full = RECT { left: 0, top: 0, right: cw, bottom: ch };
-    let dirty = if need_full { full } else { rect_clamp(dirty_opt.unwrap_or(full), cw, ch) };
-    if rect_empty(dirty) { return; }
+    let dirty = if need_full || SURFACE_DIRTY.get() { full } else { rect_clamp(dirty_opt.unwrap_or(full), cw, ch) };
+    if !rect_empty(dirty) {
+    // Pre-warm shell icons before borrowing SURFACE: SHGetImageList / GetIcon can pump COM messages (#722).
+    for it in &items {
+        if rects_intersect(rect_inflate(it.tile, 6), dirty) {
+            let _ = desk_icons::ensure_cached(it.sys_idx, icon_px);
+        }
+    }
+    if let Some((sys_idx, _, _)) = drag_ghost {
+        let _ = desk_icons::ensure_cached(sys_idx, icon_px);
+    }
 
-    SURFACE.with_borrow_mut(|surf| {
+    let pre_dirty = SURFACE_DIRTY.replace(false);
+    if pre_dirty && !need_full { RERENDER.set(true); }
+    SURFACE.with(|cell| {
+        let Ok(mut surf) = cell.try_borrow_mut() else { RERENDER.set(true); return; };
+        let surf = &mut *surf;
         if !surf.ensure(cw, ch) { return; }
-        let was_ready = surf.ready;
+        let was_ready = surf.ready && !pre_dirty;
         let eff = if !was_ready { full } else { dirty };
         fill_bg_dirty(surf, eff, live, &cutouts);
 
@@ -453,8 +514,10 @@ unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>
                     else if it.sel { draw_rounded_rect(g, it.tile, rad, 0x3DFF_FFFF, Some((0x7AFF_FFFF, 1.0))); }
                     else if is_hot { draw_rounded_rect(g, it.tile, rad, 0x24FF_FFFF, Some((0x3DFF_FFFF, 1.0))); }
 
-                    let gp_icon = desk_icons::ensure_cached(it.sys_idx, icon_px);
-                    if !gp_icon.is_null() { GdipDrawImageRectI(g, gp_icon as *mut GpImage, it.cx - icon_px / 2, it.iy, icon_px, icon_px); }
+                    let gp_icon = desk_icons::get_cached(it.sys_idx, icon_px);
+                    if !gp_icon.is_null() && it.clip == crate::clipcue::CUT { draw_faded(g, gp_icon, it.cx - icon_px / 2, it.iy, icon_px); } // cut: half-faded, like Explorer
+                    else if !gp_icon.is_null() { GdipDrawImageRectI(g, gp_icon as *mut GpImage, it.cx - icon_px / 2, it.iy, icon_px, icon_px); }
+                    if it.clip == crate::clipcue::COPY { draw_rounded_rect(g, it.tile, rad, 0, Some((argb(150, accent), 1.0))); } // copied: a thin accent outline
                     if !(edit_snap.is_some() && it.sel) {
                         if let Some((lbl, lw, lh, _, pad)) = ensure_label(&it.name, it.max_lbl_w, font_px, if it.sel { 3 } else { 2 }) {
                             GdipDrawImageRectI(g, lbl as *mut GpImage, it.cx - lw / 2, it.lbl_top - pad, lw, lh);
@@ -466,7 +529,7 @@ unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>
                     if rects_intersect(rect_inflate(mr, 2), eff) { draw_crisp_marquee(g, mr, accent); }
                 }
                 if let Some((sys_idx, gx, gy)) = drag_ghost {
-                    let gp = desk_icons::ensure_cached(sys_idx, icon_px);
+                    let gp = desk_icons::get_cached(sys_idx, icon_px);
                     let mut ia: *mut GpImageAttributes = ptr::null_mut();
                     if !gp.is_null() && GdipCreateImageAttributes(&mut ia) == 0 && !ia.is_null() {
                         let cm = ColorMatrix { m: [1.0,0.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0,0.0, 0.0,0.0,1.0,0.0,0.0, 0.0,0.0,0.0,0.72,0.0, 0.0,0.0,0.0,0.0,1.0] };
@@ -500,6 +563,11 @@ unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: Option<HDC>
             else { let hdc = GetDC(list); if !hdc.is_null() { BitBlt(hdc, dx, dy, dw, dh, surf.dc, dx, dy, SRCCOPY); ReleaseDC(list, hdc); } }
         }
     });
+    }
+    }
+    if (SURFACE_DIRTY.get() || RERENDER.replace(false)) && IsWindowVisible(list) != 0 {
+        request_render(list);
+    }
 }
 
 // ---------- Hit-Testing, Marquee, and Subclass ----------
@@ -567,9 +635,7 @@ unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
                 let mut ps: PAINTSTRUCT = std::mem::zeroed();
                 let hdc = BeginPaint(h, &mut ps);
                 if !hdc.is_null() {
-                    // Re-entrant paint during icon extraction (SHGetFileInfoW pumps messages) while render_core
-                    // already holds SURFACE mutably: skip the nested borrow, render_core returns early anyway.
-                    let ready = if RENDERING.get() { true } else { SURFACE.with_borrow(|s| s.ready) };
+                    let ready = surface_is_ready();
                     render_core(h, (ready && !rect_empty(ps.rcPaint)).then_some(ps.rcPaint), Some(hdc));
                 }
                 EndPaint(h, &ps);
@@ -577,14 +643,8 @@ unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM,
             return 0;
         }
         WM_PRINTCLIENT if !LIVE_MODE.get() => { if !(wp as HDC).is_null() { render_core(h, None, Some(wp as HDC)); } return 0; }
-        WM_DESK_RENDER => { render_core(h, None, None); return 0; }
-        WM_SIZE => {
-            let r = DefSubclassProc(h, m, wp, lp);
-            // Same re-entrancy as WM_PAINT: don't borrow SURFACE while an outer render holds it.
-            if !RENDERING.get() { SURFACE.with_borrow_mut(|s| s.ready = false); }
-            render_core(h, None, None);
-            return r;
-        }
+        WM_DESK_RENDER => { STATE.with_borrow_mut(|s| s.pending = false); render_core(h, None, None); return 0; }
+        WM_SIZE => { let r = DefSubclassProc(h, m, wp, lp); mark_surface_dirty(); render_core(h, None, None); return r; }
         WM_LBUTTONDOWN => {
             let hit = hit_item(h, pt);
             if hit < 0 {
@@ -723,5 +783,20 @@ mod tests {
         let mut s = Surface::default();
         unsafe { s.clear(); }
         drop(s);
+    }
+
+    #[test]
+    fn surface_dirty_and_ready_checks_do_not_panic_while_borrowed() {
+        SURFACE_DIRTY.set(false);
+        SURFACE.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            guard.ready = true;
+            assert!(!surface_is_ready(), "borrowed surface reports not ready instead of panicking");
+            mark_surface_dirty();
+            assert!(SURFACE_DIRTY.get());
+        });
+        assert!(!surface_is_ready());
+        SURFACE_DIRTY.set(false);
+        SURFACE.with_borrow_mut(|s| s.ready = false);
     }
 }

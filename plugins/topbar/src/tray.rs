@@ -365,23 +365,25 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
             PostMessageW(hwnd, cb, uid as usize, ev as isize);
         }
     };
-    // what Explorer sends: the raw button messages always, plus NIN_SELECT / WM_CONTEXTMENU for version 4. Many apps open
-    // only on the button-up or the double click (Steam), so NIN_SELECT alone left them dead (#115).
+    // what Explorer sends: the raw button messages always, plus NIN_SELECT / WM_CONTEXTMENU from version 3 on
+    // (Explorer sends these for version 3 icons too, and icons that only show their menu on WM_CONTEXTMENU missed
+    // the right click when it was sent only for version 4). Many apps open only on the button-up or the double click
+    // (Steam), so NIN_SELECT alone left them dead (#115).
     let now = windows_sys::Win32::System::SystemInformation::GetTickCount();
     let prev = if left { LAST_CLICK.replace((hwnd as usize, uid, now)) } else { (0, 0, 0) };
     let double = left && (prev.0, prev.1) == (hwnd as usize, uid) && now.wrapping_sub(prev.2) <= GetDoubleClickTime();
     if double {
         LAST_CLICK.set((0, 0, 0)); // a third click starts a new pair
     }
-    match (left, ver >= 4) {
-        (true, v4) => {
+    match (left, ver >= 3) {
+        (true, v3) => {
             [WM_LBUTTONDOWN, WM_LBUTTONUP].into_iter().for_each(post);
-            if v4 { post(0x400); } // NIN_SELECT
+            if v3 { post(0x400); } // NIN_SELECT
             if double { post(WM_LBUTTONDBLCLK); }
         }
-        (false, v4) => {
+        (false, v3) => {
             [WM_RBUTTONDOWN, WM_RBUTTONUP].into_iter().for_each(post);
-            if v4 { post(WM_CONTEXTMENU); }
+            if v3 { post(WM_CONTEXTMENU); }
         }
     }
 }
@@ -512,6 +514,45 @@ mod tests {
             assert!(TAPPS.with_borrow(|t| t.is_empty()));
             assert!(!tray_msg(&message(1, 2, icon)), "modify of an icon we never saw");
             TAPPS.set(Vec::new());
+        }
+    }
+
+    #[test]
+    fn a_version_3_icon_gets_the_context_menu_message_too() {
+        unsafe {
+            let owner = CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(),
+                WS_POPUP, -28000, -25000, 10, 10, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!owner.is_null());
+            const CB: u32 = WM_APP + 30;
+            tray_click((owner, 9, CB, 3), false);
+            let mut seen = Vec::new();
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, owner, CB, CB, PM_REMOVE) != 0 {
+                seen.push((m.wParam, m.lParam));
+            }
+            assert_eq!(seen.len(), 3, "button down, button up, WM_CONTEXTMENU");
+            assert_eq!(seen[0], (9, WM_RBUTTONDOWN as isize));
+            assert_eq!(seen[1], (9, WM_RBUTTONUP as isize));
+            assert_eq!(seen[2], (9, WM_CONTEXTMENU as isize));
+            DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    fn a_version_0_icon_gets_no_extra_messages() {
+        unsafe {
+            let owner = CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(),
+                WS_POPUP, -28000, -24900, 10, 10, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!owner.is_null());
+            const CB: u32 = WM_APP + 31;
+            tray_click((owner, 9, CB, 0), false);
+            let mut seen = Vec::new();
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, owner, CB, CB, PM_REMOVE) != 0 {
+                seen.push((m.wParam, m.lParam));
+            }
+            assert_eq!(seen, [(9, WM_RBUTTONDOWN as isize), (9, WM_RBUTTONUP as isize)]);
+            DestroyWindow(owner);
         }
     }
 

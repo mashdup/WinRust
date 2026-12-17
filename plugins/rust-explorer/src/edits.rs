@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// F4 / Ctrl+L / Alt+D: the address box, its text selected.
+pub(super) fn address_focus() {
+    let edit = ST.with_borrow(|st| st.edit);
+    unsafe {
+        ShowWindow(edit, SW_SHOW);
+        SetFocus(edit);
+    }
+    put(edit, EM_SETSEL, 0, -1);
+}
+
 /// Address box in search mode: empty, a grey hint says what typing does (a "?" in front still works, for those used to it).
 pub(super) fn search_focus() {
     let edit = ST.with_borrow(|st| st.edit);
@@ -52,6 +62,13 @@ pub(super) unsafe extern "system" fn label_proc(h: HWND, m: u32, wp: WPARAM, lp:
             delete_word(h);
             if desk() { desk_alpha::request_render(ST.with_borrow(|st| st.list)); }
             return 0;
+        }
+        if m == WM_LABEL_FULL {
+            // the thumbnail view shows a shortened label: replace what the list put in the box with the whole name
+            let (name, sel) = *Box::from_raw(lp as *mut (Vec<u16>, usize));
+            SetWindowTextW(h, name.as_ptr());
+            SendMessageW(h, EM_SETSEL, 0, sel as isize);
+            return 1;
         }
         let r = CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(LABEL_OLD.load(std::sync::atomic::Ordering::Relaxed)), h, m, wp, lp);
         if desk() && matches!(m, WM_CHAR | WM_KEYDOWN | WM_KEYUP | WM_PASTE | WM_CUT) { desk_alpha::request_render(ST.with_borrow(|st| st.list)); }

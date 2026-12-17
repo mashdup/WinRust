@@ -49,8 +49,16 @@ pub fn subkeys(path: &str) -> Vec<String> {
 }
 
 /// `HKLM\x` -> (HKEY_LOCAL_MACHINE, "x" as UTF-16). None for an unknown root.
+/// When `WINRUST_SID` is set (cross-account UAC), `HKCU\...` targets `HKU\<sid>\...` like `user_args` (#642).
 fn split(path: &str) -> Option<(windows_sys::Win32::System::Registry::HKEY, Vec<u16>)> {
+    let sid = std::env::var(SID_ENV).ok().filter(|s| valid_sid(s));
+    split_for(path, sid.as_deref())
+}
+
+fn split_for(path: &str, sid: Option<&str>) -> Option<(windows_sys::Win32::System::Registry::HKEY, Vec<u16>)> {
     use windows_sys::Win32::System::Registry::*;
+    let mapped = sid.filter(|s| valid_sid(s)).map(|s| for_user(path, s));
+    let path = mapped.as_deref().unwrap_or(path);
     let (root, sub) = path.split_once('\\').unwrap_or((path, ""));
     let root = match root.to_ascii_uppercase().as_str() {
         "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
@@ -172,7 +180,11 @@ pub fn valid_sid(s: &str) -> bool {
 
 /// A reg.exe key argument aimed at the user `sid`: `HKCU\x` becomes `HKU\<sid>\x`. Anything else (HKLM, values, flags) is unchanged.
 pub fn for_user(arg: &str, sid: &str) -> String {
-    let rest = ["HKCU", "HKEY_CURRENT_USER"].iter().find_map(|p| arg.strip_prefix(p).filter(|r| r.is_empty() || r.starts_with('\\')));
+    let rest = ["HKCU", "HKEY_CURRENT_USER"].iter().find_map(|p| {
+        (arg.len() >= p.len() && arg.is_char_boundary(p.len()) && arg[..p.len()].eq_ignore_ascii_case(p))
+            .then(|| &arg[p.len()..])
+            .filter(|r| r.is_empty() || r.starts_with('\\'))
+    });
     rest.map_or_else(|| arg.to_string(), |r| format!("HKU\\{sid}{r}"))
 }
 
@@ -194,6 +206,17 @@ mod tests {
         assert_eq!(for_user(r"HKCUX\a", "S-1-5-21-9"), r"HKCUX\a");
         assert_eq!(for_user("/v", "S-1-5-21-9"), "/v");
         assert!(valid_sid("S-1-5-21-1-2-3-1001") && !valid_sid("S-1-5-x; calc") && !valid_sid(""));
+    }
+
+    #[test]
+    fn native_split_follows_signed_in_user_hive() {
+        use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS};
+        let sid = "S-1-5-21-1-2-3-1001";
+        assert_eq!(split_for(r"HKCU\Software\rs-shell", Some(sid)), Some((HKEY_USERS, w(r"S-1-5-21-1-2-3-1001\Software\rs-shell"))));
+        assert_eq!(split_for(r"hkcu\Software\rs-shell", Some(sid)), Some((HKEY_USERS, w(r"S-1-5-21-1-2-3-1001\Software\rs-shell"))));
+        assert_eq!(split_for(r"HKCU\Software\rs-shell", None), Some((HKEY_CURRENT_USER, w(r"Software\rs-shell"))));
+        assert_eq!(split_for(r"HKCU\Software\rs-shell", Some("not-a-sid")), Some((HKEY_CURRENT_USER, w(r"Software\rs-shell"))));
+        assert_eq!(split_for(r"HKLM\SOFTWARE\X", Some(sid)), Some((HKEY_LOCAL_MACHINE, w(r"SOFTWARE\X"))));
     }
 
     #[test]

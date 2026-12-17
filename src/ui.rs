@@ -87,7 +87,7 @@ impl Ui {
 // layout, logical px: a setup wizard. A dark header with the accent line under it, the steps on the left, one page at a
 // time on the right, the buttons at the bottom right.
 pub(crate) const WIN_W: f32 = 800.0;
-pub(crate) const WIN_H: f32 = 650.0;
+pub(crate) const WIN_H: f32 = 700.0;
 const HEAD_H: f32 = 64.0;
 const SIDE_W: f32 = 210.0;
 const PAD: f32 = 32.0;
@@ -97,33 +97,23 @@ const FOOT_Y: f32 = WIN_H - 68.0; // the footer's hairline
 pub(crate) const BTN_H: f32 = 34.0;
 const BTN_Y: f32 = WIN_H - 50.0;
 pub(crate) const BTN_W: f32 = 130.0;
-pub(crate) const N_READY: usize = {
+/// Rows of the custom page: every component that can be installed.
+const N_ROWS: usize = {
     let (mut n, mut i) = (0, 0);
     while i < PLUGINS.len() {
-        if PLUGINS[i].actions.is_some() && PLUGINS[i].bulk {
+        if PLUGINS[i].actions.is_some() {
             n += 1;
         }
         i += 1;
     }
     n
 };
-/// Tools that change system behaviour (debloat) or remove apps for good (purge): their own group, never ticked by default.
-pub(crate) const N_EXTRA: usize = {
-    let (mut n, mut i) = (0, 0);
-    while i < PLUGINS.len() {
-        if PLUGINS[i].actions.is_some() && !PLUGINS[i].bulk {
-            n += 1;
-        }
-        i += 1;
-    }
-    n
-};
-pub(crate) const ROW_H: f32 = 28.0;
-const LIST_TOP: f32 = 180.0; // the custom page's first row
-const EXTRA_SEC_Y: f32 = LIST_TOP + N_READY as f32 * ROW_H + 12.0;
-const EXTRA_TOP: f32 = EXTRA_SEC_Y + 26.0;
+const N_GROUPS: u8 = CLEANUP + 1;
+const ROW_H: f32 = 28.0;
+const GROUP_H: f32 = 28.0; // a section's caption on the custom page
+const LIST_TOP: f32 = 152.0; // the custom page's first caption
 const NOTE_Y: f32 = FOOT_Y - 50.0; // status / the hovered component's description
-const _: () = assert!(EXTRA_TOP + N_EXTRA as f32 * ROW_H <= NOTE_Y, "the custom list runs into the note: make WIN_H taller");
+const _: () = assert!(LIST_TOP + N_GROUPS as f32 * GROUP_H + N_ROWS as f32 * ROW_H <= NOTE_Y, "the custom list runs into the note: make WIN_H taller");
 
 // clickable things
 pub(crate) const ID_MAIN: usize = 0; // the primary button of the page
@@ -133,16 +123,13 @@ pub(crate) const ID_CANCEL: usize = 3;
 pub(crate) const ID_SWITCH: usize = 4;
 pub(crate) const ID_GEAR: usize = 5;
 pub(crate) const ID_LANG: usize = 6;
-pub(crate) const ID_SHELL: usize = 7; // settings panel: replace Explorer with rust-explorer
-pub(crate) const ID_ALL: usize = 8; // "select all / none" on the custom page
 pub(crate) const ID_UPDATE: usize = 9; // "update available" link at the bottom of the step list
 const ID_BACK: usize = 10;
-const ID_EXPRESS: usize = 11;
+const ID_RECOMMENDED: usize = 11;
 const ID_CUSTOM: usize = 12;
 const ID_TRY: usize = 13; // "try without installing" on the first page, nothing installed yet
-const ID_SAFE: usize = 14;
-const ID_UPD_MODE: usize = 15; // custom page: switch between install / remove and "update selected" (#539)
-const MODE_CARDS: [usize; 3] = [ID_EXPRESS, ID_CUSTOM, ID_SAFE];
+const ID_UPD_PAGE: usize = 15; // first page: "Update" lists the installed components to update (#539)
+const MODE_CARDS: [usize; 2] = [ID_RECOMMENDED, ID_CUSTOM];
 pub(crate) const ID_CHECK: usize = 100; // + plugin index: the whole row toggles it
 pub(crate) const STARTING: usize = usize::MAX - 1; // JOB before apply() picks its first step
 
@@ -152,7 +139,7 @@ const ON_ACCENT: u32 = rgb(12, 12, 12); // text and ticks on the accent colour
 
 thread_local! {
     static PAGE: Cell<u8> = const { Cell::new(0) }; // 0 options, 1 components, 2 working, 3 done
-    static INSTALL_MODE: Cell<usize> = const { Cell::new(ID_EXPRESS) };
+    static INSTALL_MODE: Cell<usize> = const { Cell::new(ID_RECOMMENDED) };
     static REMOVING_ALL: Cell<bool> = const { Cell::new(false) }; // the job is "remove WinRust"
     static UPD_ONLY: Cell<bool> = const { Cell::new(false) }; // the custom page picks components to update, nothing is added or removed (#539)
 }
@@ -176,19 +163,14 @@ pub(crate) fn ready() -> impl Iterator<Item = usize> {
     (0..PLUGINS.len()).filter(|&i| PLUGINS[i].actions.is_some() && PLUGINS[i].bulk)
 }
 
-/// The second group: on request only (command line `install debloat` or its box here).
+/// On request only (command line `install debloat` or its box here), never part of "install everything".
 pub(crate) fn extras() -> impl Iterator<Item = usize> {
     (0..PLUGINS.len()).filter(|&i| PLUGINS[i].actions.is_some() && !PLUGINS[i].bulk)
 }
 
-/// Every row of the custom page: the components, then the extras.
+/// Every component the window can install, in install order: the components, then the extras.
 pub(crate) fn rows() -> impl Iterator<Item = usize> {
     ready().chain(extras())
-}
-
-/// The rows that are ticked, in install order (extras last).
-pub(crate) fn chosen() -> impl Iterator<Item = usize> {
-    rows().filter(|&i| SELECTED[i].load(Relaxed))
 }
 
 /// What the button would do now: (to remove, to install).
@@ -196,23 +178,18 @@ pub(crate) fn diff() -> (Vec<usize>, Vec<usize>) {
     plan(&rows().collect::<Vec<_>>(), |i| INSTALLED[i].load(Relaxed), |i| SELECTED[i].load(Relaxed))
 }
 
-/// The ticks as the custom page starts: what is installed, plus the recommended components on a fresh machine.
+/// The custom page starts as the system is, so a tick there is a change the user makes. The first page starts on
+/// "Recommended" while that has something to add.
 pub(crate) fn reset_selection() {
     UPD_ONLY.set(false);
     PICK.iter().for_each(|p| p.store(false, Relaxed));
-    for i in ready() {
-        SELECTED[i].store(selected_by_default(PLUGINS[i].name, INSTALLED[i].load(Relaxed)), Relaxed);
+    for i in rows() {
+        SELECTED[i].store(INSTALLED[i].load(Relaxed), Relaxed);
     }
-    for i in extras() {
-        SELECTED[i].store(INSTALLED[i].load(Relaxed), Relaxed); // an applied extra shows as on; a new one is never pre-ticked
-    }
+    INSTALL_MODE.set(if safe_steps().1 { ID_CUSTOM } else { ID_RECOMMENDED });
 }
 
-/// What "Express" installs (the components not there yet), in install order.
-fn express_adds() -> Vec<usize> {
-    rows().filter(|&i| !INSTALLED[i].load(Relaxed) && express_pick(PLUGINS[i].name, PLUGINS[i].bulk, false)).collect()
-}
-
+/// "Recommended": (the tools that replace nothing still to add, or the installed ones and true when none is missing).
 fn safe_steps() -> (Vec<usize>, bool) {
     safe_plan(ready().map(|i| (i, PLUGINS[i].name, INSTALLED[i].load(Relaxed))))
 }
@@ -245,48 +222,39 @@ fn card_box(k: usize) -> Box4 {
     [X0, t, X1, t + 90.0]
 }
 
-/// Row `k` of rows() on the custom page: the first N_READY in the components group, the rest in the extras group.
-pub(crate) fn row_box(k: usize, _w: f32) -> Box4 {
-    let t = if k < N_READY { LIST_TOP + k as f32 * ROW_H } else { EXTRA_TOP + (k - N_READY) as f32 * ROW_H };
-    [X0, t, X1, t + ROW_H]
+/// The custom page's list, top down: (section, None) is a section's caption, (section, Some(plugin)) a component's row.
+/// The update mode lists only what it can update; a section with nothing in it is left out.
+fn lines() -> Vec<(u8, Option<usize>, Box4)> {
+    let shown: Vec<usize> = if UPD_ONLY.get() { updatable().collect() } else { rows().collect() };
+    let (mut v, mut y) = (Vec::new(), LIST_TOP);
+    for g in 0..N_GROUPS {
+        let mine: Vec<usize> = shown.iter().copied().filter(|&i| PLUGINS[i].group == g).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        v.push((g, None, [X0, y, X1, y + GROUP_H]));
+        y += GROUP_H;
+        for i in mine {
+            v.push((g, Some(i), [X0, y, X1, y + ROW_H]));
+            y += ROW_H;
+        }
+    }
+    v
 }
 
 const NAME_X: f32 = X0 + 54.0; // the name column of a row
-const DESC_X: f32 = X0 + 232.0; // the short description column
+const DESC_X: f32 = X0 + 250.0; // the short description column
 
-/// Settings gear after the name of the plugin that has settings (topbar): (plugin index, box).
-pub(crate) fn gear_box(w: f32) -> Option<(usize, Box4)> {
-    let (k, i) = ready().enumerate().find(|&(_, i)| PLUGINS[i].settings)?;
-    let r = row_box(k, w);
-    Some((i, [DESC_X - 30.0, r[1] + 5.0, DESC_X - 6.0, r[3] - 5.0]))
-}
-
-/// "Select all / none" at the right end of the components caption.
-pub(crate) fn all_box(_w: f32) -> Box4 {
-    [X1 - 160.0, LIST_TOP - 28.0, X1, LIST_TOP - 6.0]
-}
-
-/// "Update selected" / "Install or remove": left of "Select all".
-fn upd_mode_box() -> Box4 {
-    [X1 - 400.0, LIST_TOP - 28.0, X1 - 176.0, LIST_TOP - 6.0]
+/// Settings gear on the row of the plugin that has settings (topbar): (plugin index, box).
+fn gear_box() -> Option<(usize, Box4)> {
+    lines().into_iter().find_map(|(_, i, r)| i.filter(|&i| PLUGINS[i].settings).map(|i| (i, [DESC_X - 30.0, r[1] + 5.0, DESC_X - 6.0, r[3] - 5.0])))
 }
 
 /// On/off switch inside the settings panel's first row.
 pub(crate) fn switch_box(w: f32) -> Box4 {
-    let (d, _, _) = dialog_boxes(w);
+    let (d, _, _) = settings_boxes(w);
     let mid = d[1] + 72.0 + 32.0;
     [d[2] - 24.0 - 16.0 - 40.0, mid - 12.0, d[2] - 24.0 - 16.0, mid + 12.0]
-}
-
-/// Second switch row of the settings panel: which shell to install.
-pub(crate) fn shell_switch_box(w: f32) -> Box4 {
-    let b = switch_box(w);
-    [b[0], b[1] + 64.0, b[2], b[3] + 64.0]
-}
-
-/// Index of rust-explorer in PLUGINS.
-fn explorer_idx() -> Option<usize> {
-    PLUGINS.iter().position(|p| p.name == crate::selection::RUST_EXPLORER)
 }
 
 /// "Update available: v0.6.0" at the bottom of the step list.
@@ -303,7 +271,16 @@ const LANG_LIST: &str = "WinRustLangList";
 
 /// Dialog panel and its (cancel, ok) buttons.
 pub(crate) fn dialog_boxes(w: f32) -> (Box4, Box4, Box4) {
-    let (dw, dh) = (520.0, 440.0);
+    panel_boxes(w, 440.0)
+}
+
+/// The settings panel (one switch) and its (unused, done) buttons: a dialog's, shorter.
+fn settings_boxes(w: f32) -> (Box4, Box4, Box4) {
+    panel_boxes(w, 210.0)
+}
+
+fn panel_boxes(w: f32, dh: f32) -> (Box4, Box4, Box4) {
+    let dw = 520.0;
     let (l, t) = ((w - dw) / 2.0, (WIN_H - dh) / 2.0);
     let (bt, r) = (t + dh - 20.0 - BTN_H, l + dw - 20.0);
     ([l, t, l + dw, t + dh], [r - BTN_W - 8.0 - BTN_W, bt, r - BTN_W - 8.0, bt + BTN_H], [r - BTN_W, bt, r, bt + BTN_H])
@@ -390,6 +367,16 @@ unsafe fn title(ui: &Ui, t: &str, sub: &str) {
     ui.text(sub, [X0, 122.0, X1, 144.0], 13.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
 }
 
+/// A section's caption on the custom page.
+fn group_name(g: u8) -> &'static str {
+    match g {
+        SHELL => t!("Оболочка: панель задач и Проводник", "Shell: the taskbar and Explorer", ja: "シェル: タスクバーとエクスプローラー", pt: "Shell: barra de tarefas e Explorer", zh: "外壳：任务栏和资源管理器"),
+        REPLACE => t!("Замены программ Windows", "Replacements for Windows programs", ja: "Windows プログラムの置き換え", pt: "Substitutos de programas do Windows", zh: "替换 Windows 程序"),
+        APPS => t!("Программы, которые ничего не меняют в Windows", "Apps that change nothing in Windows", ja: "Windows を何も変更しないアプリ", pt: "Apps que não mudam nada no Windows", zh: "不更改 Windows 的程序"),
+        _ => t!("Очистка Windows: только по вашему выбору", "Windows clean-up: only when you choose", ja: "Windows のクリーンアップ: 選択したときのみ", pt: "Limpeza do Windows: só quando você escolher", zh: "Windows 清理：仅在手动选择时"),
+    }
+}
+
 /// The status line (the last job's message, a language switch) or `fallback`, wrapped over two lines above the footer.
 unsafe fn note(ui: &Ui, fallback: &str) {
     let (m, ok) = MSG.lock().unwrap().clone();
@@ -398,7 +385,7 @@ unsafe fn note(ui: &Ui, fallback: &str) {
 }
 
 fn names(v: &[usize]) -> String {
-    v.iter().map(|&i| PLUGINS[i].name).collect::<Vec<_>>().join(", ")
+    v.iter().map(|&i| PLUGINS[i].title.get()).collect::<Vec<_>>().join(", ")
 }
 
 pub(crate) unsafe fn paint(hwnd: HWND) {
@@ -498,25 +485,19 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 ui.text_in(if *ok { "\u{E73E}" } else { "\u{E711}" }, [X0, y, X0 + 16.0, y + 20.0], 11.0, 700, if *ok { ACCENT } else { BAD }, DT_LEFT | DT_SINGLELINE | DT_VCENTER, icons);
                 ui.text(text, [X0 + 22.0, y, X1, y + 20.0], 12.5, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             }
-            let adds = express_adds();
-            let express_text = if adds.is_empty() {
-                t!("Всё рекомендуемое уже стоит: установленные компоненты обновятся из этой версии, настройки сохранятся.", "Everything recommended is already there: the installed components are updated from this version, settings are kept.", ja: "推奨コンポーネントはすべてインストール済みです。インストール済みのものをこのバージョンで更新し、設定は保持されます。", pt: "Tudo o que é recomendado já está instalado: os componentes instalados são atualizados a partir desta versão, as configurações são mantidas.", zh: "推荐的组件都已安装：将用此版本更新已安装的组件，设置会保留。", es: "Ya está todo lo recomendado: los componentes instalados se actualizan desde esta versión y la configuración se conserva.", de: "Alles Empfohlene ist bereits vorhanden: Die installierten Komponenten werden mit dieser Version aktualisiert, die Einstellungen bleiben erhalten.", fr: "Tout ce qui est recommandé est déjà installé : les composants seront mis à jour avec cette version, sans modifier vos réglages.", tr: "Önerilenlerin hepsi zaten yüklü: bileşenler bu sürümden güncellenecek, ayarların korunacak.", tw: "所有建議的元件均已安裝：將使用此版本更新已安裝的元件，並保留設定。").to_string()
-            } else {
-                tf!("Установит: {}. Проводник и очистка Windows не трогаются, ничего не удаляется.", "Installs {}. Explorer and the Windows clean-up are left alone, nothing is removed.", ja: "インストールするもの: {}。エクスプローラーと Windows のクリーンアップには触れず、何も削除しません。", pt: "Instala: {}. O Explorer e a limpeza do Windows ficam como estão, nada é removido.", zh: "将安装：{}。不动资源管理器和 Windows 清理，也不会删除任何东西。", es: "Instala {}. No toca el Explorador ni la limpieza de Windows, y no quita nada.", de: "Installiert {}. Der Explorer und die Windows-Bereinigung bleiben unangetastet, nichts wird entfernt.", fr: "Installe {}. L’Explorateur et le nettoyage de Windows restent inchangés ; rien n’est supprimé.", tr: "{} yüklenir. Explorer ve Windows temizliği olduğu gibi kalır; hiçbir şey kaldırılmaz.", tw: "將安裝：{}。不會變更檔案總管與 Windows 清理項目，也不會移除任何內容。", names(&adds))
-            };
+            let (adds, all_there) = safe_steps();
             let cards = [
-                (t!("Экспресс (рекомендуется)", "Express (recommended)", ja: "高速 (推奨)", pt: "Expressa (recomendada)", zh: "快速（推荐）", es: "Rápida (recomendada)", de: "Express (empfohlen)", fr: "Express (recommandé)", tr: "Hızlı (önerilen)", tw: "快速（建議）", ko: "빠른 설치(권장)"), express_text),
                 (
-                    t!("Выборочная установка (для опытных)", "Custom (advanced)", ja: "カスタム (上級者向け)", pt: "Personalizada (avançada)", zh: "自定义（高级）", es: "Personalizada (avanzada)", de: "Benutzerdefiniert (für Fortgeschrittene)", fr: "Personnalisée (avancé)", tr: "Özel (gelişmiş)", tw: "自訂（進階）", ko: "사용자 지정(고급)"),
-                    t!("Выберите компоненты сами: в том числе замену Проводника, очистку Windows и удаление того, что уже стоит.", "Pick the components yourself, including the Explorer replacement, the Windows clean-up and removing what is installed.", ja: "コンポーネントを自分で選びます。エクスプローラーの置き換え、Windows のクリーンアップ、インストール済みのものの削除も含みます。", pt: "Escolha os componentes você mesmo, incluindo a substituição do Explorer, a limpeza do Windows e a remoção do que já está instalado.", zh: "自己挑选组件，包括替换资源管理器、清理 Windows 以及移除已安装的组件。", es: "Elige tú los componentes, incluidos el reemplazo del Explorador, la limpieza de Windows y quitar lo instalado.", de: "Wählen Sie die Komponenten selbst aus, einschließlich Explorer-Ersatz, Windows-Bereinigung und Entfernen des Installierten.", fr: "Choisissez vous-même les composants, notamment le remplacement de l’Explorateur, le nettoyage de Windows et la suppression des composants installés.", tr: "Explorer'ın yerini almayı, Windows temizliğini ve kurulu bileşenleri kaldırmayı da içeren seçenekleri kendin seç.", tw: "自行挑選元件，包含替換檔案總管、Windows 清理以及移除已安裝的項目。", ko: "탐색기 교체, Windows 정리, 기존 구성 요소 제거를 포함해 설치할 항목을 직접 선택합니다.").to_string(),
+                    t!("Рекомендуемая", "Recommended", ja: "推奨", pt: "Recomendada", zh: "推荐"),
+                    if all_there {
+                        t!("Анализ диска, просмотр фото и параметры уже стоят. Остальное выбирается ниже.", "Disk analysis, the photo viewer and Settings are already installed. Pick anything else below.", ja: "ディスク分析、フォト ビューアー、設定はインストール済みです。ほかのものは下で選べます。", pt: "Análise de disco, visualizador de fotos e Configurações já estão instalados. Escolha o resto abaixo.", zh: "磁盘分析、图片查看器和设置都已安装。其他组件请在下方选择。").to_string()
+                    } else {
+                        tf!("Установит: {}. Ничего в Windows не заменяется и не удаляется.", "Installs {}. Nothing in Windows is replaced or removed.", ja: "インストールするもの: {}。Windows のものは何も置き換えず、削除もしません。", pt: "Instala: {}. Nada no Windows é substituído ou removido.", zh: "将安装：{}。不替换也不删除 Windows 的任何东西。", names(&adds))
+                    },
                 ),
                 (
-                    t!("Безопасный режим", "Safe Mode", ja: "セーフ モード", pt: "Modo seguro", zh: "安全模式"),
-                    if ready().any(|i| INSTALLED[i].load(Relaxed) && matches!(PLUGINS[i].name, "rust-search" | "rtaskmgr-win32" | RUST_EXPLORER)) {
-                        t!("Только настройки, анализ дисков и просмотр фото. Уже установленные замены останутся.", "Settings, WinRust Disk and Photo Viewer only. Existing replacements stay installed.", ja: "設定、WinRust Disk、フォト ビューアーのみ。導入済みの置き換えはそのままです。", pt: "Só Configurações, WinRust Disk e Visualizador de Fotos. As substituições já instaladas são mantidas.", zh: "仅安装设置、WinRust Disk 和照片查看器。已安装的替代组件保持原样。").to_string()
-                    } else {
-                        t!("Только настройки, анализ дисков и просмотр фото. Поиск Windows, диспетчер задач и Проводник остаются.", "Settings, WinRust Disk and Photo Viewer. Keeps Windows Search, Task Manager and Explorer.", ja: "設定、WinRust Disk、フォト ビューアー。Windows 検索、タスク マネージャー、エクスプローラーはそのままです。", pt: "Configurações, WinRust Disk e Visualizador de Fotos. Mantém a Pesquisa do Windows, o Gerenciador de Tarefas e o Explorer.", zh: "设置、WinRust Disk 和照片查看器。保留 Windows 搜索、任务管理器和资源管理器。").to_string()
-                    },
+                    t!("Выбрать самому", "Choose yourself", ja: "自分で選ぶ", pt: "Escolher você mesmo", zh: "自己选择"),
+                    t!("Панель задач, замена Проводника, поиск, диспетчер задач, очистка Windows. Здесь же удаляется установленное.", "The taskbar, the Explorer replacement, search, Task Manager, the Windows clean-up. Installed components are removed here too.", ja: "タスクバー、エクスプローラーの置き換え、検索、タスク マネージャー、Windows のクリーンアップ。インストール済みのものの削除もここで行います。", pt: "Barra de tarefas, substituição do Explorer, pesquisa, Gerenciador de Tarefas, limpeza do Windows. Os componentes instalados também são removidos aqui.", zh: "任务栏、替换资源管理器、搜索、任务管理器、Windows 清理。已安装的组件也在这里移除。").to_string(),
                 ),
             ];
             for (k, (&id, (head, text))) in MODE_CARDS.iter().zip(&cards).enumerate() {
@@ -536,63 +517,54 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 let rb = rollback_box(w);
                 ui.text(t!("Удалить WinRust", "Remove WinRust", ja: "WinRust を削除", pt: "Remover a WinRust", zh: "移除 WinRust", es: "Quitar WinRust", de: "WinRust entfernen", fr: "Désinstaller WinRust", tr: "WinRust'u kaldır", tw: "移除 WinRust", ko: "WinRust 제거"), rb, 13.0, 400, if hot(ID_ROLLBACK) { lerp(BAD, TEXT, 0.3) } else { BAD }, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
             }
-            let update = if mode == ID_SAFE { safe_steps().1 } else { adds.is_empty() && n_inst > 0 };
+            if updatable().next().is_some() {
+                button(&ui, back_box(), t!("Обновить…", "Update…", ja: "更新…", pt: "Atualizar…", zh: "更新…"), 1, hot(ID_UPD_PAGE));
+            }
             let label = if mode == ID_CUSTOM {
                 t!("Далее", "Next", ja: "次へ", pt: "Avançar", zh: "下一步", es: "Siguiente", de: "Weiter", fr: "Suivant", tr: "İleri", tw: "下一步", ko: "다음")
-            } else if update {
-                t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", de: "Aktualisieren", fr: "Mettre à jour", tr: "Güncelle", tw: "更新", ko: "업데이트")
             } else {
                 t!("Установить", "Install", ja: "インストール", pt: "Instalar", zh: "安装", es: "Instalar", de: "Installieren", fr: "Installer", tr: "Yükle", tw: "安裝", ko: "설치")
             };
-            button(&ui, primary_box(), label, 0, hot(ID_MAIN));
+            let off = mode == ID_RECOMMENDED && all_there;
+            button(&ui, primary_box(), label, if off { 3 } else { 0 }, hot(ID_MAIN));
         }
         1 => {
-            title(&ui, t!("Выборочная установка", "Custom installation", ja: "カスタム インストール", pt: "Instalação personalizada", zh: "自定义安装", es: "Instalación personalizada", de: "Benutzerdefinierte Installation", fr: "Installation personnalisée", tr: "Özel kurulum", tw: "自訂安裝", ko: "사용자 지정 설치"), t!("Отметьте, что должно стоять. Снятая галочка у установленного компонента удалит его.", "Tick what should be installed. Unticking an installed component removes it.", ja: "インストールするものにチェックを入れてください。インストール済みのもののチェックを外すと削除されます。", pt: "Marque o que deve ficar instalado. Desmarcar um componente instalado o remove.", zh: "勾选要安装的组件。取消勾选已安装的组件会将其移除。", es: "Marca lo que se debe instalar. Desmarcar un componente instalado lo quita.", de: "Haken Sie an, was installiert werden soll. Wenn Sie den Haken bei einer installierten Komponente entfernen, wird sie entfernt.", fr: "Cochez les composants à installer. Décocher un composant installé le supprimera.", tr: "Yüklemek istediklerini işaretle. Kurulu bir bileşenin işaretini kaldırırsan o bileşen silinir.", tw: "勾選要安裝的元件。取消勾選已安裝的元件將會移除它。", ko: "설치할 구성 요소를 선택하세요. 이미 설치된 항목의 선택을 해제하면 제거됩니다."));
-            ui.text(t!("Компоненты", "Components", ja: "コンポーネント", pt: "Componentes", zh: "组件", es: "Componentes", de: "Komponenten", fr: "Composants", tr: "Bileşenler", tw: "元件", ko: "구성 요소"), [X0, LIST_TOP - 28.0, X1, LIST_TOP - 6.0], 12.0, 700, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
             let upd = UPD_ONLY.get();
-            let all_on = if upd { picked().len() == updatable().count() } else { chosen().filter(|&i| PLUGINS[i].bulk).count() == N_READY };
-            if updatable().next().is_some() {
-                let mode = if upd { t!("Установка и удаление", "Install or remove", ja: "インストールと削除", pt: "Instalar ou remover", zh: "安装或移除") } else { t!("Обновить выбранные", "Update selected", ja: "選択したものを更新", pt: "Atualizar selecionados", zh: "更新所选") };
-                ui.text(mode, upd_mode_box(), 12.5, 600, if hot(ID_UPD_MODE) { TEXT } else { ACCENT }, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            }
-            ui.text(if all_on { t!("Снять все", "Select none", ja: "すべて選択解除", pt: "Desmarcar tudo", zh: "全不选", es: "No seleccionar ninguno", de: "Keine auswählen", fr: "Tout désélectionner", tr: "Seçimleri temizle", tw: "全不選", ko: "모두 선택 해제") } else { t!("Выбрать все", "Select all", ja: "すべて選択", pt: "Selecionar tudo", zh: "全选", es: "Seleccionar todo", de: "Alle auswählen", fr: "Tout sélectionner", tr: "Hepsini seç", tw: "全選", ko: "모두 선택") }, all_box(w), 12.5, 600, if hot(ID_ALL) { TEXT } else { ACCENT }, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
-            if N_EXTRA > 0 {
-                ui.text(t!("Дополнительно", "Extras", ja: "オプション", pt: "Extras", zh: "附加功能", fr: "Options supplémentaires", tr: "Ekstralar", tw: "附加功能"), [X0, EXTRA_SEC_Y, X1, EXTRA_SEC_Y + 22.0], 12.0, 700, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-                ui.text(t!("Только по вашему выбору", "Only when you choose", ja: "選択したときのみ", pt: "Somente quando você escolher", zh: "仅在手动选择时", es: "Solo si tú lo eliges", de: "Nur nach Ihrer Wahl", fr: "Uniquement sur demande", tr: "Yalnızca sen seçersen", tw: "僅於手動選取時"), [X0, EXTRA_SEC_Y, X1, EXTRA_SEC_Y + 22.0], 12.0, 400, lerp(DIM, BG, 0.3), DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+            if upd {
+                title(&ui, t!("Обновление", "Update", ja: "更新", pt: "Atualização", zh: "更新"), t!("Отмеченное обновится из этой версии установщика. Настройки сохраняются.", "The ticked components are updated from this installer. Settings are kept.", ja: "チェックしたものをこのインストーラーから更新します。設定は保持されます。", pt: "Os marcados são atualizados a partir deste instalador. As configurações são mantidas.", zh: "勾选的组件将用此安装程序更新，设置会保留。"));
+            } else {
+                title(&ui, t!("Выборочная установка", "Custom installation", ja: "カスタム インストール", pt: "Instalação personalizada", zh: "自定义安装", es: "Instalación personalizada", de: "Benutzerdefinierte Installation", fr: "Installation personnalisée", tr: "Özel kurulum", tw: "自訂安裝", ko: "사용자 지정 설치"), t!("Отметьте, что должно стоять. Снятая галочка у установленного компонента удалит его.", "Tick what should be installed. Unticking an installed component removes it.", ja: "インストールするものにチェックを入れてください。インストール済みのもののチェックを外すと削除されます。", pt: "Marque o que deve ficar instalado. Desmarcar um componente instalado o remove.", zh: "勾选要安装的组件。取消勾选已安装的组件会将其移除。", es: "Marca lo que se debe instalar. Desmarcar un componente instalado lo quita.", de: "Haken Sie an, was installiert werden soll. Wenn Sie den Haken bei einer installierten Komponente entfernen, wird sie entfernt.", fr: "Cochez les composants à installer. Décocher un composant installé le supprimera.", tr: "Yüklemek istediklerini işaretle. Kurulu bir bileşenin işaretini kaldırırsan o bileşen silinir.", tw: "勾選要安裝的元件。取消勾選已安裝的元件將會移除它。", ko: "설치할 구성 요소를 선택하세요. 이미 설치된 항목의 선택을 해제하면 제거됩니다."));
             }
             let (to_rm, to_add) = diff();
-            let gear = gear_box(w);
-            for (k, i) in rows().enumerate() {
+            let gear = gear_box();
+            for (g, row, r) in lines() {
+                let Some(i) = row else {
+                    ui.text(group_name(g), [X0, r[1] + 6.0, X1, r[3]], 12.0, 700, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                    continue;
+                };
                 let p = &PLUGINS[i];
-                let r = row_box(k, w);
                 let mid = (r[1] + r[3]) / 2.0;
                 if hot(ID_CHECK + i) {
                     ui.shape(r, 0.0, argb(rgb(44, 44, 44), 255));
                 }
                 ui.shape([r[0], r[3] - hair, r[2], r[3]], 0.0, argb(rgb(48, 48, 48), 255));
-                let can = !upd || updatable().any(|u| u == i);
                 let on = if upd { PICK[i].load(Relaxed) } else { SELECTED[i].load(Relaxed) };
-                check(&ui, [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0], on, if upd { !can } else { locked(i) });
+                check(&ui, [X0 + 8.0, mid - 9.0, X0 + 26.0, mid + 9.0], on, !upd && locked(i));
                 ui.text_in(p.glyph, [X0 + 32.0, mid - 10.0, X0 + 50.0, mid + 10.0], 14.0, 400, tile_color(p.name), DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
-                ui.text(p.name, [NAME_X, r[1], DESC_X - 34.0, r[3]], 13.5, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-                if let Some((_, gb)) = gear.filter(|&(gi, _)| gi == i) {
+                let gb = gear.filter(|&(gi, _)| gi == i).map(|(_, gb)| gb);
+                ui.text(p.title.get(), [NAME_X, r[1], gb.map_or(DESC_X - 8.0, |b| b[0] - 4.0), r[3]], 13.5, 600, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                if let Some(gb) = gb {
                     ui.text_in("\u{E713}", gb, 14.0, 400, if hot(ID_GEAR) { TEXT } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE, icons);
                 }
                 let installed = INSTALLED[i].load(Relaxed);
                 let status = if upd {
-                    if PICK[i].load(Relaxed) && can {
-                        Some((t!("Будет обновлён", "Will be updated", ja: "更新されます", pt: "Será atualizado", zh: "将被更新"), ACCENT))
-                    } else if installed {
-                        Some((t!("Не меняется", "Left as it is", ja: "変更なし", pt: "Fica como está", zh: "保持不变"), DIM))
-                    } else {
-                        None
-                    }
+                    Some(if on { (t!("Будет обновлён", "Will be updated", ja: "更新されます", pt: "Será atualizado", zh: "将被更新"), ACCENT) } else { (t!("Не меняется", "Left as it is", ja: "変更なし", pt: "Fica como está", zh: "保持不变"), DIM) })
                 } else if to_rm.contains(&i) {
                     Some((t!("Будет удалён", "Will be removed", ja: "削除されます", pt: "Será removido", zh: "将被移除", es: "Se quitará", de: "Wird entfernt", fr: "Sera supprimé", tr: "Kaldırılacak", tw: "將會移除"), BAD))
                 } else if to_add.contains(&i) {
                     Some((t!("Будет установлен", "Will be installed", ja: "インストールされます", pt: "Será instalado", zh: "将被安装", es: "Se instalará", de: "Wird installiert", fr: "Sera installé", tr: "Yüklenecek", tw: "將會安裝"), ACCENT))
                 } else if installed {
-                    Some((if p.bulk { t!("Установлен", "Installed", ja: "インストール済み", pt: "Instalado", zh: "已安装", es: "Instalado", de: "Installiert", fr: "Installé", tr: "Yüklü", tw: "已安裝") } else { t!("Применён", "Applied", ja: "適用済み", pt: "Aplicado", zh: "已应用", es: "Aplicado", de: "Angewendet", fr: "Appliqué", tr: "Uygulandı", tw: "已套用") }, DIM))
+                    Some((if p.group != CLEANUP { t!("Установлен", "Installed", ja: "インストール済み", pt: "Instalado", zh: "已安装", es: "Instalado", de: "Installiert", fr: "Installé", tr: "Yüklü", tw: "已安裝") } else { t!("Применён", "Applied", ja: "適用済み", pt: "Aplicado", zh: "已应用", es: "Aplicado", de: "Angewendet", fr: "Appliqué", tr: "Uygulandı", tw: "已套用") }, DIM))
                 } else {
                     None
                 };
@@ -617,7 +589,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 if n_pick == 0 { (t!("Ничего не выбрано", "Nothing selected", ja: "未選択", pt: "Nada selecionado", zh: "未选择").to_string(), 3) } else { (tf!("Обновить ({n_pick})", "Update ({n_pick})", ja: "更新 ({n_pick})", pt: "Atualizar ({n_pick})", zh: "更新（{n_pick}）"), 0) }
             } else { match (to_rm.len(), to_add.len()) {
                 (0, 0) if n_inst == 0 => (t!("Ничего не выбрано", "Nothing selected", ja: "未選択", pt: "Nada selecionado", zh: "未选择", es: "No hay nada seleccionado", de: "Nichts ausgewählt", fr: "Aucun composant sélectionné", tr: "Hiçbir şey seçilmedi", tw: "未選取任何項目").to_string(), 3),
-                (0, 0) => (t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", de: "Aktualisieren", fr: "Mettre à jour", tr: "Güncelle", tw: "更新", ko: "업데이트").to_string(), 0),
+                (0, 0) => (t!("Нет изменений", "No changes", ja: "変更なし", pt: "Nenhuma alteração", zh: "没有更改").to_string(), 3),
                 (0, a) => (tf!("Установить ({a})", "Install ({a})", ja: "インストール ({a})", pt: "Instalar ({a})", zh: "安装（{a}）", es: "Instalar ({a})", de: "Installieren ({a})", fr: "Installer ({a})", tr: "Yükle ({a})", tw: "安裝（{a}）"), 0),
                 (r, 0) => (tf!("Удалить ({r})", "Remove ({r})", ja: "削除 ({r})", pt: "Remover ({r})", zh: "移除（{r}）", es: "Quitar ({r})", de: "Entfernen ({r})", fr: "Supprimer ({r})", tr: "Kaldır ({r})", tw: "移除（{r}）"), 2),
                 (r, a) => (tf!("Применить +{a} −{r}", "Apply +{a} −{r}", ja: "適用 +{a} −{r}", pt: "Aplicar +{a} −{r}", zh: "应用 +{a} −{r}", es: "Aplicar +{a} −{r}", de: "Anwenden +{a} −{r}", fr: "Appliquer +{a} −{r}", tr: "Uygula +{a} -{r}", tw: "套用 +{a} −{r}"), 0),
@@ -651,7 +623,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 ui.round([bar[0], bar[1], bar[0] + (bar[2] - bar[0]) * f, bar[3]], 1.0, ACCENT, ACCENT);
                 let (i, install) = steps[q];
                 let verb = if install { t!("Устанавливается", "Installing", ja: "インストール中", pt: "Instalando", zh: "正在安装", es: "Instalando", de: "Wird installiert", fr: "Installation en cours", tr: "Yükleniyor", tw: "正在安裝") } else { t!("Удаляется", "Removing", ja: "削除中", pt: "Removendo", zh: "正在移除", es: "Quitando", de: "Wird entfernt", fr: "Suppression", tr: "Kaldırılıyor", tw: "正在移除") };
-                (format!("{verb}: {}  ({} / {total})", PLUGINS[i].name, q + 1), Some(f))
+                (format!("{verb}: {}  ({} / {total})", PLUGINS[i].title.get(), q + 1), Some(f))
             };
             ui.text(&now_text, [X0, 160.0, X1 - 60.0, 182.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             if let Some(f) = frac {
@@ -665,7 +637,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                     _ => ("\u{E915}", rgb(90, 90, 90), t!("В очереди", "Queued", ja: "待機中", pt: "Na fila", zh: "已排队", es: "En cola", de: "In der Warteschlange", fr: "En attente", tr: "Sırada", tw: "已排入佇列")),
                 };
                 ui.text_in(glyph, [X0, y, X0 + 18.0, y + 24.0], 11.0, 700, gc, DT_LEFT | DT_SINGLELINE | DT_VCENTER, icons);
-                ui.text(PLUGINS[i].name, [X0 + 26.0, y, X0 + 260.0, y + 24.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                ui.text(PLUGINS[i].title.get(), [X0 + 26.0, y, X0 + 260.0, y + 24.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
                 ui.text(word, [X0 + 260.0, y, X1, y + 24.0], 12.5, 400, DIM, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
             }
             let _ = n;
@@ -702,7 +674,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
                 if y + 26.0 > NOTE_Y {
                     break;
                 }
-                ui.text(PLUGINS[*i].name, [X0, y, X0 + 260.0, y + 26.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+                ui.text(PLUGINS[*i].title.get(), [X0, y, X0 + 260.0, y + 26.0], 13.0, 400, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
                 let (word, c) = match err {
                     Some(_) => (t!("Ошибка", "Failed", ja: "失敗", pt: "Falhou", zh: "失败", es: "Falló", de: "Fehlgeschlagen", fr: "Échec", tr: "Başarısız", tw: "失敗"), BAD),
                     None if *install => (t!("Установлен", "Installed", ja: "インストール済み", pt: "Instalado", zh: "已安装", es: "Instalado", de: "Installiert", fr: "Installé", tr: "Yüklü", tw: "已安裝"), ACCENT),
@@ -729,27 +701,20 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         button(&ui, okb, &ok_label, if danger { 2 } else { 0 }, hot(ID_OK));
     }
 
-    // settings panel of a plugin (topbar: OneDrive switch, which shell)
+    // settings panel of a plugin (topbar: the OneDrive icon)
     if let Some(i) = SETTINGS.get() {
         ui.shape([0.0, 0.0, w, WIN_H + 1.0], 0.0, argb(0, 160));
-        let (d, _, closeb) = dialog_boxes(w);
+        let (d, _, closeb) = settings_boxes(w);
         ui.round(d, 4.0, PANEL, BORDER);
         ui.shape([d[0], d[1], d[2], d[1] + 3.0], 0.0, argb(ACCENT, 255));
-        ui.text(&tf!("Настройки {}", "{} settings", ja: "{} の設定", pt: "Configurações de {}", zh: "{} 设置", es: "Configuración de {}", de: "{}-Einstellungen", fr: "Paramètres de {}", tr: "{} ayarları", tw: "{} 設定", PLUGINS[i].name), [d[0] + 24.0, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0], 16.0, 600, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 128.0];
+        ui.text(&tf!("Настройки: {}", "{} settings", ja: "{} の設定", pt: "Configurações de {}", zh: "{} 设置", es: "Configuración de {}", de: "{}-Einstellungen", fr: "Paramètres de {}", tr: "{} ayarları", tw: "{} 設定", PLUGINS[i].title.get()), [d[0] + 24.0, d[1] + 22.0, d[2] - 24.0, d[1] + 50.0], 16.0, 600, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let group = [d[0] + 24.0, d[1] + 72.0, d[2] - 24.0, d[1] + 72.0 + 64.0];
         let inner = rgb(56, 56, 56);
         ui.round(group, 3.0, inner, inner);
-        ui.shape([group[0] + 16.0, group[1] + 64.0, group[2], group[1] + 64.0 + hair], 0.0, argb(rgb(72, 72, 74), 255));
-        let rows = [
-            (t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el ícono de OneDrive", de: "OneDrive-Symbol ausblenden", fr: "Masquer l’icône OneDrive", tr: "OneDrive simgesini gizle", tw: "隱藏 OneDrive 圖示"), t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando", de: "Die Synchronisierung läuft weiter", fr: "La synchronisation continue de fonctionner", tr: "Eşitleme çalışmaya devam eder", tw: "同步處理功能仍可正常運作"), od_hidden(), switch_box(w)),
-            (t!("Заменить Проводник", "Replace Explorer", ja: "エクスプローラーを置き換える", pt: "Substituir o Explorer", zh: "替换资源管理器", es: "Reemplazar el Explorador", de: "Explorer ersetzen", fr: "Remplacer l’Explorateur", tr: "Explorer'ın yerini al", tw: "替換檔案總管"), t!("Оболочкой становится rust-explorer", "rust-explorer becomes the shell", ja: "rust-explorer がシェルになります", pt: "O rust-explorer passa a ser o shell", zh: "rust-explorer 将成为外壳", es: "rust-explorer pasa a ser el shell", de: "rust-explorer wird zur Shell", fr: "rust-explorer devient l’environnement de bureau", tr: "rust-explorer sistem kabuğu olur", tw: "rust-explorer 將成為系統殼層"), explorer_idx().is_some_and(|e| SELECTED[e].load(Relaxed)), shell_switch_box(w)),
-        ];
-        for (k, (name, note, on, sw)) in rows.into_iter().enumerate() {
-            let t = group[1] + k as f32 * 64.0;
-            ui.text(name, [group[0] + 16.0, t + 12.0, sw[0] - 12.0, t + 32.0], 14.0, 500, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            ui.text(note, [group[0] + 16.0, t + 32.0, sw[0] - 12.0, t + 52.0], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            switch(&ui, sw, on, false);
-        }
+        let (sw, t) = (switch_box(w), group[1]);
+        ui.text(t!("Скрыть значок OneDrive", "Hide the OneDrive icon", ja: "OneDrive アイコンを隠す", pt: "Ocultar o ícone do OneDrive", zh: "隐藏 OneDrive 图标", es: "Ocultar el ícono de OneDrive", de: "OneDrive-Symbol ausblenden", fr: "Masquer l’icône OneDrive", tr: "OneDrive simgesini gizle", tw: "隱藏 OneDrive 圖示"), [group[0] + 16.0, t + 12.0, sw[0] - 12.0, t + 32.0], 14.0, 500, TEXT, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        ui.text(t!("Синхронизация продолжает работать", "Sync keeps working", ja: "同期は引き続き動作します", pt: "A sincronização continua funcionando", zh: "同步功能仍可正常使用", es: "La sincronización sigue funcionando", de: "Die Synchronisierung läuft weiter", fr: "La synchronisation continue de fonctionner", tr: "Eşitleme çalışmaya devam eder", tw: "同步處理功能仍可正常運作"), [group[0] + 16.0, t + 32.0, sw[0] - 12.0, t + 52.0], 12.0, 400, DIM, DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+        switch(&ui, sw, od_hidden(), false);
         button(&ui, closeb, t!("Готово", "Done", ja: "完了", pt: "Concluído", zh: "完成", es: "Listo", de: "Fertig", fr: "Terminé", tr: "Tamamlandı", tw: "完成"), 0, hot(ID_CANCEL));
     }
 
@@ -788,8 +753,8 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
     let w = rc.right as f32 / s;
     let inside = |b: Box4| x >= b[0] * s && x <= b[2] * s && y >= b[1] * s && y <= b[3] * s;
     if SETTINGS.get().is_some() {
-        let (_, _, closeb) = dialog_boxes(w);
-        return if inside(switch_box(w)) { Some(ID_SWITCH) } else if inside(shell_switch_box(w)) { Some(ID_SHELL) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
+        let (_, _, closeb) = settings_boxes(w);
+        return if inside(switch_box(w)) { Some(ID_SWITCH) } else if inside(closeb) { Some(ID_CANCEL) } else { None };
     }
     if DIALOG.with_borrow(|d| d.is_some()) {
         let (_, cancel, ok) = dialog_boxes(w);
@@ -818,25 +783,23 @@ pub(crate) unsafe fn hit(hwnd: HWND, lp: isize) -> Option<usize> {
             if !n_inst && inside(try_box()) {
                 return Some(ID_TRY);
             }
-            inside(primary_box()).then_some(ID_MAIN)
+            if updatable().next().is_some() && inside(back_box()) {
+                return Some(ID_UPD_PAGE);
+            }
+            let off = INSTALL_MODE.get() == ID_RECOMMENDED && safe_steps().1;
+            (inside(primary_box()) && !off).then_some(ID_MAIN)
         }
         1 => {
-            if gear_box(w).is_some_and(|(_, b)| inside(b)) {
+            if gear_box().is_some_and(|(_, b)| inside(b)) {
                 return Some(ID_GEAR);
             }
-            if inside(all_box(w)) {
-                return Some(ID_ALL);
-            }
-            if updatable().next().is_some() && inside(upd_mode_box()) {
-                return Some(ID_UPD_MODE);
-            }
-            if let Some(i) = rows().enumerate().find_map(|(k, i)| inside(row_box(k, w)).then_some(i)) {
+            if let Some(i) = lines().into_iter().find_map(|(_, i, r)| i.filter(|_| inside(r))) {
                 return Some(ID_CHECK + i);
             }
             if inside(back_box()) {
                 return Some(ID_BACK);
             }
-            let off = if UPD_ONLY.get() { picked().is_empty() } else { diff() == (vec![], vec![]) && !n_inst };
+            let off = if UPD_ONLY.get() { picked().is_empty() } else { diff() == (vec![], vec![]) };
             (inside(primary_box()) && !off).then_some(ID_MAIN)
         }
         3 => {
@@ -882,19 +845,12 @@ pub(crate) unsafe fn finished(hwnd: HWND) {
     InvalidateRect(hwnd, null(), 0);
 }
 
-/// The button's job: removes what was unticked, installs what was ticked, nothing else. With no change it updates the
-/// installed components from this installer (not the extras: purge would run again). A failed step does not stop the
-/// others; the failures are listed at the end. `h` = window to repaint between steps.
+/// The custom page's job: removes what was unticked, installs what was ticked, nothing else. A failed step does not
+/// stop the others; the failures are listed at the end. `h` = window to repaint between steps.
 pub(crate) fn apply(h: isize) -> Result<String, String> {
     let (rm, add) = diff();
-    let update = rm.is_empty() && add.is_empty();
-    let steps: Vec<(usize, bool)> = if update {
-        ready().filter(|&i| INSTALLED[i].load(Relaxed)).map(|i| (i, true)).collect()
-    } else {
-        // removals in reverse install order: rust-explorer before topbar, else rs-shell restarts the bar or starts an Explorer that never becomes the shell (#324)
-        rm.iter().rev().map(|&i| (i, false)).chain(add.iter().map(|&i| (i, true))).collect()
-    };
-    apply_steps(h, steps, update)
+    // diff() lists removals in reverse install order already: rust-explorer before topbar, else rs-shell restarts the bar or starts an Explorer that never becomes the shell (#324)
+    apply_steps(h, rm.iter().map(|&i| (i, false)).chain(add.iter().map(|&i| (i, true))).collect(), false)
 }
 
 fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<String, String> {
@@ -907,11 +863,11 @@ fn apply_steps(h: isize, steps: Vec<(usize, bool)>, update: bool) -> Result<Stri
         match r {
             Ok(_) => {
                 warned |= !WARN.lock().unwrap().is_empty(); // each step clears the list first
-                if install { added.push(PLUGINS[i].name) } else { removed.push(PLUGINS[i].name) }
+                if install { added.push(PLUGINS[i].title.get()) } else { removed.push(PLUGINS[i].title.get()) }
                 RESULTS.lock().unwrap().push((i, install, None));
             }
             Err(e) => {
-                failed.push(format!("{}: {e}", PLUGINS[i].name));
+                failed.push(format!("{}: {e}", PLUGINS[i].title.get()));
                 RESULTS.lock().unwrap().push((i, install, Some(e)));
             }
         }
@@ -970,13 +926,6 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             if let Err(e) = set_od_hidden(!od_hidden()) {
                 *MSG.lock().unwrap() = (tf!("Ошибка: {e}", "Error: {e}", ja: "エラー: {e}", pt: "Erro: {e}", zh: "错误：{e}", de: "Fehler: {e}", fr: "Erreur : {e}", tr: "Hata: {e}", tw: "錯誤：{e}"), false);
             }
-        } else if id == ID_SHELL {
-            if let Some(e) = explorer_idx() {
-                let on = !SELECTED[e].fetch_xor(true, Relaxed);
-                if let Some((other, v)) = linked(PLUGINS[e].name, on) {
-                    PLUGINS.iter().position(|p| p.name == other).inspect(|&o| SELECTED[o].store(v, Relaxed));
-                }
-            }
         } else if id == ID_CANCEL {
             SETTINGS.set(None);
         }
@@ -1000,7 +949,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
         (_, ID_UPDATE) => {
             let _ = Command::new("explorer.exe").arg(format!("{}/latest", update::BASE)).spawn();
         }
-        (0, ID_EXPRESS | ID_CUSTOM | ID_SAFE) => {
+        (0, ID_RECOMMENDED | ID_CUSTOM) => {
             INSTALL_MODE.set(id);
             repaint();
         }
@@ -1010,20 +959,19 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             HOVER.set(None);
             repaint();
         }
-        (0, ID_MAIN) if INSTALL_MODE.get() == ID_SAFE => {
-            let (indices, update) = safe_steps();
-            let steps = indices.into_iter().map(|i| (i, true)).collect();
-            let h = hwnd as isize;
-            start(hwnd, STARTING, move || apply_steps(h, steps, update));
-        }
         (0, ID_MAIN) => {
-            // Express: the recommended set on top of what is there, no questions (nothing is removed or replaced beyond
-            // the components' own job); with everything there already it is an update
-            for i in rows() {
-                SELECTED[i].store(express_pick(PLUGINS[i].name, PLUGINS[i].bulk, INSTALLED[i].load(Relaxed)), Relaxed);
-            }
+            // Recommended: only the tools that replace nothing, no questions
+            let steps = safe_steps().0.into_iter().map(|i| (i, true)).collect();
             let h = hwnd as isize;
-            start(hwnd, STARTING, move || apply(h));
+            start(hwnd, STARTING, move || apply_steps(h, steps, false));
+        }
+        (0, ID_UPD_PAGE) => {
+            UPD_ONLY.set(true);
+            updatable().for_each(|i| PICK[i].store(true, Relaxed));
+            MSG.lock().unwrap().0.clear();
+            PAGE.set(1);
+            HOVER.set(None);
+            repaint();
         }
         (0, ID_TRY) => {
             // its own process: the trial outlives this window and always puts the taskbar back
@@ -1041,6 +989,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             act: Act::Rollback,
         }),
         (1, ID_BACK) => {
+            UPD_ONLY.set(false);
             PAGE.set(0);
             HOVER.set(None);
             repaint();
@@ -1050,36 +999,18 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             HOVER.set(None);
             repaint();
         }
-        (1, ID_UPD_MODE) => {
-            UPD_ONLY.set(!UPD_ONLY.get());
-            repaint();
-        }
-        (1, ID_ALL) if UPD_ONLY.get() => {
-            let on = picked().len() < updatable().count();
-            updatable().for_each(|i| PICK[i].store(on, Relaxed));
-            repaint();
-        }
         (1, i) if i >= ID_CHECK && UPD_ONLY.get() => {
-            let i = i - ID_CHECK;
-            if updatable().any(|u| u == i) {
-                PICK[i].fetch_xor(true, Relaxed);
-            }
+            PICK[i - ID_CHECK].fetch_xor(true, Relaxed);
             repaint();
         }
         (1, ID_MAIN) if UPD_ONLY.get() => {
-            let names: Vec<&str> = picked().iter().map(|&i| PLUGINS[i].name).collect();
             ask(hwnd, Dialog {
                 title: t!("Обновить выбранные?", "Update the selected?", ja: "選択したものを更新しますか?", pt: "Atualizar os selecionados?", zh: "更新所选项目？").into(),
-                text: tf!("Будут обновлены из этой версии установщика: {}. Остальные компоненты не трогаются, настройки сохраняются.", "Updated from this installer: {}. The other components are left alone, settings are kept.", ja: "このインストーラーから更新: {}。他のコンポーネントは変更されず、設定は保持されます。", pt: "Atualizados a partir deste instalador: {}. Os outros componentes ficam como estão, as configurações são mantidas.", zh: "将用此安装程序更新：{}。其他组件保持不变，设置会保留。", names.join(", ")),
+                text: tf!("Будут обновлены из этой версии установщика: {}. Остальные компоненты не трогаются, настройки сохраняются.", "Updated from this installer: {}. The other components are left alone, settings are kept.", ja: "このインストーラーから更新: {}。他のコンポーネントは変更されず、設定は保持されます。", pt: "Atualizados a partir deste instalador: {}. Os outros componentes ficam como estão, as configurações são mantidas.", zh: "将用此安装程序更新：{}。其他组件保持不变，设置会保留。", names(&picked())),
                 ok: t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新").into(),
                 danger: false,
                 act: Act::UpdatePicked,
             })
-        }
-        (1, ID_ALL) => {
-            let on = chosen().filter(|&i| PLUGINS[i].bulk).count() < N_READY;
-            ready().for_each(|i| SELECTED[i].store(on, Relaxed));
-            repaint();
         }
         (1, i) if i >= ID_CHECK => {
             let i = i - ID_CHECK;
@@ -1091,13 +1022,6 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             }
             repaint();
         }
-        (1, ID_MAIN) if diff() == (vec![], vec![]) => ask(hwnd, Dialog {
-            title: t!("Обновить WinRust?", "Update WinRust?", ja: "WinRust を更新しますか?", pt: "Atualizar a WinRust?", zh: "更新 WinRust？", es: "¿Actualizar WinRust?", de: "WinRust aktualisieren?", fr: "Mettre WinRust à jour ?", tr: "WinRust güncellensin mi?", tw: "要更新 WinRust 嗎？").into(),
-            text: t!("Установленные компоненты будут переустановлены из этой версии установщика. Настройки сохранятся.", "The installed components will be reinstalled from this version of the installer. Settings are kept.", ja: "インストール済みのコンポーネントを、このバージョンのインストーラーから再インストールします。設定は保持されます。", pt: "Os componentes instalados serão reinstalados a partir desta versão do instalador. As configurações são mantidas.", zh: "已安装的组件将用此版本的安装程序重新安装。设置会被保留。", es: "Los componentes instalados se reinstalarán desde esta versión del instalador. La configuración se conserva.", de: "Die installierten Komponenten werden mit dieser Version des Installationsprogramms neu installiert. Die Einstellungen bleiben erhalten.", fr: "Les composants installés seront réinstallés depuis cette version de l’installeur. Vos réglages seront conservés.", tr: "Kurulu bileşenler kurucunun bu sürümünden yeniden yüklenecek. Ayarların korunacak.", tw: "已安裝的元件將使用此版本的安裝程式重新安裝，並保留所有設定。").into(),
-            ok: t!("Обновить", "Update", ja: "更新", pt: "Atualizar", zh: "更新", es: "Actualizar", de: "Aktualisieren", fr: "Mettre à jour", tr: "Güncelle", tw: "更新", ko: "업데이트").into(),
-            danger: false,
-            act: Act::InstallAll,
-        }),
         (1, ID_MAIN) => {
             let (rm, add) = diff();
             let mut text = String::new();
@@ -1112,7 +1036,7 @@ pub(crate) unsafe fn click(hwnd: HWND, id: usize) {
             }
             // what the big ones change gets its own warning
             for &i in add.iter().filter(|&&i| PLUGINS[i].name == RUST_EXPLORER || !PLUGINS[i].bulk) {
-                text.push_str(&format!("\n\n{}: {}", PLUGINS[i].name, PLUGINS[i].warn.get()));
+                text.push_str(&format!("\n\n{}: {}", PLUGINS[i].title.get(), PLUGINS[i].warn.get()));
             }
             if !add.is_empty() {
                 text.push_str(t!("\n\nТочка восстановления создаётся, если включена защита системы.", "\n\nA restore point is made if System Protection is on.", ja: "\n\nシステムの保護が有効なら復元ポイントを作成します。", pt: "\n\nUm ponto de restauração é criado se a Proteção do Sistema estiver ativa.", zh: "\n\n如果已开启系统保护，安装前会创建还原点。", es: "\n\nSe crea un punto de restauración si la Protección del sistema está activada.", de: "\n\nEin Wiederherstellungspunkt wird erstellt, wenn der Systemschutz aktiviert ist.", fr: "\n\nUn point de restauration est créé si la protection du système est activée.", tr: "\n\nSistem Koruması açıksa geri yükleme noktası oluşturulur.", tw: "\n\n如果已開啟系統保護，將會建立還原點。"));

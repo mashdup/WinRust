@@ -1,6 +1,6 @@
 // NTFS MFT reader shared by rs-du (console) and wiztree (GUI).
 use std::{collections::HashMap, mem::size_of, ptr};
-use crate::{t, tf};
+use crate::{mft_runs, t, tf};
 use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*, System::{IO::DeviceIoControl, Ioctl::*}};
 
 pub const MASK: u64 = 0xFFFF_FFFF_FFFF;
@@ -38,20 +38,8 @@ pub fn data_runs(b: &[u8]) -> Option<Vec<(u64, u64)>> {
         if ty == 0x80 && rd(b, o + 8, 1)? != 0 && rd(b, o + 9, 1)? == 0 { break; }
         o += len;
     }
-    let (mut p, mut lcn, mut runs) = (o + rd(b, o + 0x20, 2)? as usize, 0i64, vec![]);
-    while let Some(&h) = b.get(p) {
-        if h == 0 { break; }
-        let (ln, on) = ((h & 15) as usize, (h >> 4) as usize);
-        if ln > 8 || on > 8 { return None; } // a damaged run list: the fields are at most 8 bytes
-        let clusters = rd(b, p + 1, ln)?;
-        let off = rd(b, p + 1 + ln, on)?;
-        let shift = 64 - 8 * on as u32;
-        let delta = if on == 0 { 0 } else { ((off << shift) as i64) >> shift };
-        lcn = lcn.checked_add(delta)?;
-        runs.push((if on == 0 { 0 } else { lcn as u64 }, clusters));
-        p += 1 + ln + on;
-    }
-    Some(runs)
+    let p = o + rd(b, o + 0x20, 2)? as usize;
+    mft_runs::decode(b.get(p..).unwrap_or_default())
 }
 
 /// Parses one raw MFT record into (base record ref, what it holds). Extension records (base != 0) carry attributes
@@ -102,19 +90,28 @@ pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
     }
 }
 
+/// Closes the volume handle however `scan` returns: every error path must release it.
+struct Volume(HANDLE);
+
+impl Drop for Volume {
+    fn drop(&mut self) { unsafe { CloseHandle(self.0) }; }
+}
+
 pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
     let path: Vec<u16> = format!("\\\\.\\{drive}:").encode_utf16().chain([0]).collect();
     let h = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut()) };
     if h == INVALID_HANDLE_VALUE { return Err(tf!("не удалось открыть том {0}: (нужны права администратора), код {1}", "cannot open volume {0}: (run as administrator), error {1}", ja: "ボリューム {0}: を開けません (管理者として実行してください)、エラー {1}", pt: "não foi possível abrir o volume {0}: (execute como administrador), erro {1}", zh: "无法打开卷 {0}:（请以管理员身份运行），错误 {1}", es: "no se puede abrir el volumen {0}: (ejecuta como administrador), error {1}", de: "Volume {0}: kann nicht geöffnet werden (als Administrator ausführen), Fehler {1}", tr: "{0} birimi açılamadı: (yönetici olarak aç), hata {1}", tw: "無法開啟磁碟區 {0}:（請以系統管理員身分執行），錯誤 {1}", drive, unsafe { GetLastError() })); }
+    let h = Volume(h);
     let mut vd: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
     let mut n = 0u32;
-    let ok = unsafe { DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, ptr::null(), 0, &mut vd as *mut _ as _, size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, ptr::null_mut()) };
+    let ok = unsafe { DeviceIoControl(h.0, FSCTL_GET_NTFS_VOLUME_DATA, ptr::null(), 0, &mut vd as *mut _ as _, size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, ptr::null_mut()) };
     if ok == 0 { return Err(tf!("{0}: не NTFS (код {1})", "{0}: is not NTFS (error {1})", ja: "{0}: は NTFS ではありません (エラー {1})", pt: "{0}: não é NTFS (erro {1})", zh: "{0}: 不是 NTFS（错误 {1}）", es: "{0}: no es NTFS (error {1})", de: "{0}: ist nicht NTFS (Fehler {1})", tr: "{0}: NTFS değil (hata {1})", tw: "{0}: 不是 NTFS（錯誤 {1}）", drive, unsafe { GetLastError() })); }
     let (rs, cl) = (vd.BytesPerFileRecordSegment as usize, vd.BytesPerCluster as u64);
+    if rs == 0 { return Err(t!("размер записи MFT равен нулю", "the MFT record size is zero").to_string()); }
     // Record 0 is $MFT itself: its data runs say where the whole table lives, then we read it in big chunks.
     let mut out = vec![0u8; 12 + rs];
     let inp = NTFS_FILE_RECORD_INPUT_BUFFER { FileReferenceNumber: 0 };
-    let ok = unsafe { DeviceIoControl(h, FSCTL_GET_NTFS_FILE_RECORD, &inp as *const _ as _, size_of::<NTFS_FILE_RECORD_INPUT_BUFFER>() as u32, out.as_mut_ptr() as _, out.len() as u32, &mut n, ptr::null_mut()) };
+    let ok = unsafe { DeviceIoControl(h.0, FSCTL_GET_NTFS_FILE_RECORD, &inp as *const _ as _, size_of::<NTFS_FILE_RECORD_INPUT_BUFFER>() as u32, out.as_mut_ptr() as _, out.len() as u32, &mut n, ptr::null_mut()) };
     if ok == 0 { return Err(tf!("не удалось прочитать запись $MFT, код {0}", "cannot read the $MFT record, error {0}", ja: "$MFT レコードを読めません、エラー {0}", pt: "não foi possível ler o registro $MFT, erro {0}", zh: "无法读取 $MFT 记录，错误 {0}", es: "no se puede leer el registro de $MFT, error {0}", de: "Der $MFT-Eintrag kann nicht gelesen werden, Fehler {0}", tr: "$MFT kaydı okunamadı, hata {0}", tw: "無法讀取 $MFT 記錄，錯誤 {0}", unsafe { GetLastError() })); }
     let rec0 = out[12..12 + rs].to_vec();
     // the ioctl already hands back a record with the fixups undone (raw reads below do not)
@@ -131,7 +128,7 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
         while len > 0 {
             let want = len.min(buf.len() as u64) as usize;
             let mut got = 0u32;
-            let ok = unsafe { SetFilePointerEx(h, pos, ptr::null_mut(), FILE_BEGIN) != 0 && ReadFile(h, buf.as_mut_ptr() as _, want as u32, &mut got, ptr::null_mut()) != 0 };
+            let ok = unsafe { SetFilePointerEx(h.0, pos, ptr::null_mut(), FILE_BEGIN) != 0 && ReadFile(h.0, buf.as_mut_ptr() as _, want as u32, &mut got, ptr::null_mut()) != 0 };
             if !ok || got as usize != want { return Err(tf!("не удалось прочитать MFT на байте {0}, код {1}", "reading the MFT failed at byte {0}, error {1}", ja: "バイト {0} で MFT を読めません、エラー {1}", pt: "falha ao ler a MFT no byte {0}, erro {1}", zh: "读取 MFT 在字节 {0} 处失败，错误 {1}", es: "falló la lectura de la MFT en el byte {0}, error {1}", de: "Lesen der MFT bei Byte {0} fehlgeschlagen, Fehler {1}", tr: "MFT okuması {0} bayt konumunda başarısız, hata {1}", tw: "讀取 MFT 時在位元組 {0} 處失敗，錯誤 {1}", pos, unsafe { GetLastError() })); }
             for c in buf[..want].chunks_exact_mut(rs) {
                 seen += 1;
@@ -143,7 +140,6 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
             len -= want as u64;
         }
     }
-    unsafe { CloseHandle(h) };
     recs.retain(|_, r| !r.name.is_empty()); // no $FILE_NAME anywhere (e.g. attribute list in a record we never saw)
     eprintln!("mft: {seen} slots read, {magic} with FILE magic, {} named", recs.len());
     Ok(recs)

@@ -49,6 +49,15 @@ pub(crate) fn close_rect(r: &RECT) -> RECT {
     RECT { left: r.right - s - sc(4), top: r.top + sc(4), right: r.right - sc(4), bottom: r.top + sc(4) + s }
 }
 
+/// The pointer is on the close box of card `c`.
+unsafe fn close_hot(host: HWND, c: &RECT) -> bool {
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    windows_sys::Win32::Graphics::Gdi::ScreenToClient(host, &mut pt);
+    let x = close_rect(c);
+    pt.x >= x.left && pt.x < x.right && pt.y >= x.top && pt.y < x.bottom
+}
+
 /// Where the preview goes inside a card: under the title row (and above the media strip when present).
 fn preview_area_with(r: &RECT, media: bool) -> RECT {
     let bottom_pad = sc(8) + if media { sc(MEDIA_H) } else { 0 };
@@ -190,7 +199,13 @@ unsafe fn paint_cards(host: HWND, wins: &[HWND], rects: &[RECT], ids: &[Option<T
         let x = close_rect(c);
         text(mem, &win_title(w), RECT { left: c.left + sc(30), top: c.top, right: x.left - sc(4), bottom: c.top + t }, pal().text, 0);
         if on || pointed {
-            text(mem, "\u{2715}", x, pal().text, DT_CENTER);
+            // red under the pointer, like every Windows close box (#610)
+            let hot = close_hot(host, c);
+            if hot {
+                fill(mem, x, 0x001C_2BC4, sc(4));
+                frame.opaque(x, sc(4));
+            }
+            text(mem, "\u{2715}", x, if hot { 0x00FF_FFFF } else { pal().text }, DT_CENTER);
         }
         // Some windows register a thumbnail without supplying pixels. Paint the large icon anyway,
         // entirely under the destination so a frame, when available, covers it without a second icon showing.
@@ -246,11 +261,78 @@ struct PvState {
     cx: i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PreviewHold {
+    Hover, // hides 300 ms after the pointer leaves both the preview and its button
+    WaitingRelease, // opened from a menu header: ignore releasing the click that opened it
+    Pinned(isize), // stays up until hovered, Escape, another flyout, focus change, or an outside click
+}
+
+#[derive(Clone, Copy)]
+struct HoldInput {
+    inside: bool,
+    on_btn: bool,
+    down: bool,
+    esc: bool,
+    fly_open: bool,
+    fg: isize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HoldStep {
+    Keep(PreviewHold, u64),
+    Hide,
+}
+
+fn step_hold(hold: PreviewHold, away: u64, now: u64, i: HoldInput) -> HoldStep {
+    if i.fly_open {
+        return HoldStep::Hide; // never leave a preview sitting behind an open menu or flyout
+    }
+    match hold {
+        PreviewHold::Hover => {
+            if i.inside || i.on_btn {
+                HoldStep::Keep(PreviewHold::Hover, 0)
+            } else if away == 0 {
+                HoldStep::Keep(PreviewHold::Hover, now)
+            } else if now.saturating_sub(away) > 300 {
+                HoldStep::Hide // a short grace period: the pointer crosses the gap between the button and the previews
+            } else {
+                HoldStep::Keep(PreviewHold::Hover, away)
+            }
+        }
+        PreviewHold::WaitingRelease => {
+            if i.esc {
+                HoldStep::Hide
+            } else if i.down {
+                HoldStep::Keep(PreviewHold::WaitingRelease, 0)
+            } else if i.inside || i.on_btn {
+                HoldStep::Keep(PreviewHold::Hover, 0)
+            } else {
+                HoldStep::Keep(PreviewHold::Pinned(i.fg), 0)
+            }
+        }
+        PreviewHold::Pinned(saved_fg) => {
+            if i.esc || (!i.inside && (i.down || i.fg != saved_fg)) {
+                HoldStep::Hide
+            } else if i.inside || i.on_btn {
+                HoldStep::Keep(PreviewHold::Hover, 0)
+            } else {
+                HoldStep::Keep(PreviewHold::Pinned(saved_fg), 0)
+            }
+        }
+    }
+}
+
+unsafe fn mouse_down() -> bool {
+    (GetAsyncKeyState(VK_LBUTTON as i32) | GetAsyncKeyState(VK_RBUTTON as i32) | GetAsyncKeyState(VK_MBUTTON as i32)) < 0
+}
+
 thread_local! {
     pub(crate) static PVWND: Cell<HWND> = const { Cell::new(null_mut()) };
     static PV: RefCell<PvState> = RefCell::new(PvState::default());
     static PV_BTN: Cell<i32> = const { Cell::new(NONE) };
     static PV_AWAY: Cell<u64> = const { Cell::new(0) };
+    static PV_HOLD: Cell<PreviewHold> = const { Cell::new(PreviewHold::Hover) };
 }
 
 /// True when any window in `wins` belongs to the active SMTC media session.
@@ -263,15 +345,30 @@ unsafe fn has_media_for(wins: &[HWND]) -> bool {
 
 /// Shows the windows of app button `btn` as live previews above it. False when it has no windows (the caller shows the tip).
 pub(crate) unsafe fn show_preview(btn: i32, cx: i32) -> bool {
+    show_preview_inner(btn, cx, false)
+}
+
+/// Same as `show_preview`, but waits for the pointer to reach it (instead of hiding after 300 ms) so triggering from a tall menu header works (#713).
+pub(crate) unsafe fn show_preview_pinned(btn: i32, cx: i32) -> bool {
+    show_preview_inner(btn, cx, true)
+}
+
+unsafe fn show_preview_inner(btn: i32, cx: i32, pinned: bool) -> bool {
     let wins: Vec<HWND> = BTNS.with_borrow(|b| b.get(btn as usize).map(|b| b.wins.clone()).unwrap_or_default()).into_iter().filter(|&w| IsWindow(w) != 0).collect();
     let pv = PVWND.get();
     if wins.is_empty() || pv.is_null() || btn <= 0 {
         return false;
     }
+    let hold = if pinned {
+        if mouse_down() { PreviewHold::WaitingRelease } else { PreviewHold::Pinned(GetForegroundWindow() as isize) }
+    } else {
+        PreviewHold::Hover
+    };
     PV_BTN.set(btn);
     PV_AWAY.set(0);
+    PV_HOLD.set(hold);
     layout(pv, wins, cx);
-    SetTimer(pv, 1, 150, None); // hides it once the pointer has left both the button and the previews
+    SetTimer(pv, 1, if pinned { 50 } else { 150 }, None); // hides it once the pointer has left (or the user clicks away when pinned)
     // Refresh SMTC in the background so media controls work even when Dynamic Island / Quick Settings haven't polled yet.
     let pv_raw = pv as usize;
     std::thread::spawn(move || {
@@ -319,6 +416,8 @@ pub(crate) unsafe fn hide_preview() {
     let mut old = PV.take();
     unregister(pv, &mut old.ids);
     PV_BTN.set(NONE);
+    PV_AWAY.set(0);
+    PV_HOLD.set(PreviewHold::Hover);
 }
 
 pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -345,11 +444,20 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
                 p.media_hot = mh;
                 c
             });
-            if changed {
+            thread_local!(static ON_X: Cell<bool> = const { Cell::new(false) });
+            let on_x = PV.with_borrow(|p| card_at(&p.rects, x, y).is_some_and(|k| close_hot(hwnd, &p.rects[k])));
+            if ON_X.replace(on_x) != on_x || changed {
                 InvalidateRect(hwnd, null(), 0);
             }
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
+            if msg == WM_LBUTTONUP && PV_HOLD.get() == PreviewHold::WaitingRelease {
+                // a header click released over a card (e.g. top bar or multi-row grid) must not pick or close that window
+                PV_HOLD.set(PreviewHold::Hover);
+                PV_AWAY.set(0);
+                SetTimer(hwnd, 1, 150, None);
+                return 0;
+            }
             let Some((k, w, r, media)) = PV.with_borrow(|p| card_at(&p.rects, x, y).map(|k| (k, p.wins[k], p.rects[k], p.media))) else { return 0 };
             if msg == WM_LBUTTONUP && media {
                 if let Some(j) = media_hit(&r, x, y) {
@@ -381,12 +489,24 @@ pub(crate) unsafe extern "system" fn pv_proc(hwnd: HWND, msg: u32, wp: WPARAM, l
             let mut wr: RECT = zeroed();
             GetWindowRect(hwnd, &mut wr);
             let inside = pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom;
-            if inside || HOT.get() == PV_BTN.get() {
-                PV_AWAY.set(0);
-            } else if PV_AWAY.get() == 0 {
-                PV_AWAY.set(now_ms());
-            } else if now_ms().saturating_sub(PV_AWAY.get()) > 300 {
-                hide_preview(); // a short grace period: the pointer crosses the gap between the button and the previews
+            let hold = PV_HOLD.get();
+            let input = HoldInput {
+                inside,
+                on_btn: HOT.get() == PV_BTN.get(),
+                down: hold != PreviewHold::Hover && mouse_down(),
+                esc: hold != PreviewHold::Hover && GetAsyncKeyState(VK_ESCAPE as i32) < 0,
+                fly_open: fly::any_open(),
+                fg: if hold != PreviewHold::Hover { GetForegroundWindow() as isize } else { 0 },
+            };
+            match step_hold(hold, PV_AWAY.get(), now_ms(), input) {
+                HoldStep::Keep(next, away) => {
+                    PV_HOLD.set(next);
+                    PV_AWAY.set(away);
+                    if hold != PreviewHold::Hover && next == PreviewHold::Hover {
+                        SetTimer(hwnd, 1, 150, None);
+                    }
+                }
+                HoldStep::Hide => hide_preview(),
             }
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -459,5 +579,30 @@ mod tests {
     #[test]
     fn grid_of_nothing_is_empty() {
         assert_eq!(grid(0, 100, 100, 10, 10, 1).0.len(), 0);
+    }
+
+    #[test]
+    fn pinned_preview_waits_for_release_then_dismisses_cleanly() {
+        use super::{HoldInput, HoldStep, PreviewHold, step_hold};
+        let idle = HoldInput { inside: false, on_btn: false, down: false, esc: false, fly_open: false, fg: 42 };
+        // while the opening click is still held, wait without hiding even outside the popup
+        assert_eq!(step_hold(PreviewHold::WaitingRelease, 0, 100, HoldInput { down: true, ..idle }), HoldStep::Keep(PreviewHold::WaitingRelease, 0));
+        // released inside hands straight off to normal hover; released outside pins with the current foreground window
+        assert_eq!(step_hold(PreviewHold::WaitingRelease, 0, 120, HoldInput { inside: true, ..idle }), HoldStep::Keep(PreviewHold::Hover, 0));
+        assert_eq!(step_hold(PreviewHold::WaitingRelease, 0, 120, idle), HoldStep::Keep(PreviewHold::Pinned(42), 0));
+        // pinned stays visible well past the 300 ms hover grace period until the pointer enters or the user dismisses it
+        assert_eq!(step_hold(PreviewHold::Pinned(42), 0, 5_000, idle), HoldStep::Keep(PreviewHold::Pinned(42), 0));
+        assert_eq!(step_hold(PreviewHold::Pinned(42), 0, 5_100, HoldInput { down: true, ..idle }), HoldStep::Hide);
+        assert_eq!(step_hold(PreviewHold::Pinned(42), 0, 5_100, HoldInput { fg: 99, ..idle }), HoldStep::Hide);
+        assert_eq!(step_hold(PreviewHold::Pinned(42), 0, 5_100, HoldInput { esc: true, ..idle }), HoldStep::Hide);
+        assert_eq!(step_hold(PreviewHold::Pinned(42), 0, 5_100, HoldInput { fly_open: true, ..idle }), HoldStep::Hide);
+        // clicking or hovering inside (or back on the bar button) switches to hover instead of hiding
+        assert_eq!(step_hold(PreviewHold::Pinned(42), 0, 5_100, HoldInput { inside: true, down: true, ..idle }), HoldStep::Keep(PreviewHold::Hover, 0));
+        assert_eq!(step_hold(PreviewHold::Pinned(42), 0, 5_100, HoldInput { on_btn: true, ..idle }), HoldStep::Keep(PreviewHold::Hover, 0));
+        // once in hover mode, the 300 ms grace period hides it after leaving, and any open flyout hides it at once
+        assert_eq!(step_hold(PreviewHold::Hover, 0, 5_200, idle), HoldStep::Keep(PreviewHold::Hover, 5_200));
+        assert_eq!(step_hold(PreviewHold::Hover, 5_200, 5_500, idle), HoldStep::Keep(PreviewHold::Hover, 5_200));
+        assert_eq!(step_hold(PreviewHold::Hover, 5_200, 5_501, idle), HoldStep::Hide);
+        assert_eq!(step_hold(PreviewHold::Hover, 0, 5_200, HoldInput { inside: true, fly_open: true, ..idle }), HoldStep::Hide);
     }
 }

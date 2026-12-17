@@ -101,6 +101,7 @@ enum Op {
     Monitor,  // which display the rows below act on
     Topology, // extend / duplicate / one screen only
     Primary,  // make the selected display the main one
+    BarHere,  // the topbar's taskbar on the selected display (not the main one)
     Screen,
     Sleep,
     Plan,
@@ -129,9 +130,10 @@ enum Cmd {
     Vpn(ext::Vpn),
     CleanTemp,
     EmptyBin,
-    Uninstall(String),
+    /// The uninstall command and the program's icon (file, index).
+    Uninstall(String, Option<(String, i32)>),
     BtPair(String),
-    BtUnpair(String),
+    BtDevice(String), // a paired device: click connects, right click offers to remove it
     BtScan,
     AppsSort,
     BtFiles(&'static str), // fsquirt.exe -send / -receive

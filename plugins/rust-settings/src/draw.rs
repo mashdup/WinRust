@@ -148,6 +148,29 @@ pub(super) fn refresh_fonts() {
     });
 }
 
+thread_local! {
+    /// Program icons of the Apps page by (file, index, size): loaded when a row is first drawn, then kept for the
+    /// process (null: the file has no such icon).
+    static PROGRAM_ICONS: RefCell<std::collections::HashMap<(String, i32, i32), HICON>> = RefCell::new(std::collections::HashMap::new());
+}
+
+/// The icon of an installed program at `px` pixels, or the generic program icon.
+unsafe fn program_icon(src: &Option<(String, i32)>, px: i32) -> HICON {
+    unsafe {
+        let ic = src.as_ref().map_or(null_mut(), |(file, index)| {
+            PROGRAM_ICONS.with_borrow_mut(|m| {
+                *m.entry((file.clone(), *index, px)).or_insert_with(|| {
+                    let mut ic: HICON = null_mut();
+                    let w = wide(file);
+                    let ok = windows_sys::Win32::UI::Shell::SHDefExtractIconW(w.as_ptr(), *index, 0, &mut ic, null_mut(), px as u32 & 0xFFFF) == 0;
+                    if ok { ic } else { null_mut() }
+                })
+            })
+        });
+        if ic.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { ic }
+    }
+}
+
 pub(super) unsafe fn paint(hwnd: HWND) {
     unsafe {
         refresh_fonts();
@@ -318,6 +341,14 @@ pub(super) unsafe fn paint(hwnd: HWND) {
                         }
                     }
                     Row::Item(label, value, cmd) => {
+                        let mut inner = inner;
+                        if let Cmd::Uninstall(_, src) = cmd {
+                            // the program's icon on the left, as in Windows' list
+                            let sz = p(24);
+                            let ic = program_icon(src, sz);
+                            DrawIconEx(mem, inner.left, (inner.top + inner.bottom - sz) / 2, ic, sz, sz, 0, null_mut(), DI_NORMAL);
+                            inner.left += sz + p(12);
+                        }
                         let armed = a.armed.as_deref() == Some(label.as_str());
                         let lw = text_width(mem, body, label).min((inner.right - inner.left) * 3 / 5);
                         text(mem, body, label, RECT { right: inner.left + lw, ..inner }, if armed { winrust_common::style::BAD } else { t.fg }, DT_LEFT);

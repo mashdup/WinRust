@@ -5,6 +5,7 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 | File under `src/` | What |
 |---|---|
 | `actions.rs` | open, new, rename, paste, properties and ZIP handling. |
+| `clipcue.rs` | the cue on files waiting on the clipboard (#681): cut = dimmed icon, copy = outline. |
 | `desk_alpha.rs` | Unified Windows 11-style desktop compositor for rust-explorer --desktop. Replaces LWA_COLORKEY with 32-bit pre |
 | `desk_icons.rs` | High-DPI desktop shell icon extraction (SHIL_LARGE / EXTRALARGE / JUMBO with GDI+ bicubic scaling) and translu |
 | `desk_metrics.rs` | Desktop icon metrics: the icon size, the grid cell and the label font, in DIP. |

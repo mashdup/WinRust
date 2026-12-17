@@ -44,7 +44,7 @@ impl Task<'_> {
         };
         let principal = match &user {
             Some(u) => format!("<UserId>{u}</UserId><LogonType>InteractiveToken</LogonType>"),
-            // no LogonType: the schema has no value for SYSTEM and the scheduler rejects "ServiceAccount"
+            // no LogonType: the XML schema has no ServiceAccount value, Task Scheduler rejects it (0x80041318)
             None => "<UserId>S-1-5-18</UserId>".into(),
         };
         let level = if self.highest { "HighestAvailable" } else { "LeastPrivilege" };

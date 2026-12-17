@@ -223,7 +223,17 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
 }
 
 pub(super) fn edit_pin(h: HWND, path: &Path, action: pins::Action) {
-    if let Err(e) = ui::save_pin(path, action) {
+    pins_saved(h, ui::save_pin(path, action));
+}
+
+/// A Quick access pin dragged to place `to` of the list without it.
+pub(super) fn move_pin(h: HWND, path: &Path, to: usize) {
+    pins_saved(h, ui::save_pin_place(path, to));
+}
+
+/// After a change of the Quick access list: this pane and every other window show the new list, or the error.
+fn pins_saved(h: HWND, saved: std::io::Result<()>) {
+    if let Err(e) = saved {
         warn(h, &tf!("Не удалось сохранить быстрый доступ: {}", "Couldn't save Quick access: {}", ja: "クイック アクセスを保存できませんでした: {}", pt: "Não foi possível salvar o Acesso rápido: {}", zh: "无法保存快速访问：{}", e));
         return;
     }

@@ -132,7 +132,7 @@ pub(super) unsafe fn open(path: &[u16]) {
     if winrust_common::open_this_pc(&p) {
         return;
     }
-    if p.to_lowercase().ends_with(".lnk") {
+    if p.to_lowercase().ends_with(".lnk") || p.to_lowercase().ends_with(".appref-ms") {
         bump(&p);
     }
     if p.to_lowercase().starts_with("ms-settings:") {

@@ -519,6 +519,9 @@ impl App {
                     let i = i.floor() as usize;
                     if i < ui.rows.len() {
                         let r = &ui.rows[i];
+                        if r.header {
+                            return Hit::None; // a section heading is no row to select
+                        }
                         let chev_x = lay.col_x[0] + (12.0 * self.scale) as i32 + r.depth as i32 * (22.0 * self.scale) as i32;
                         if matches!(ui.page, Page::Processes | Page::Users) && r.expandable && x >= chev_x - (4.0 * self.scale) as i32 && x < chev_x + (22.0 * self.scale) as i32 {
                             return Hit::Chevron(i);
@@ -824,6 +827,7 @@ impl App {
         };
         if let Some(t) = target {
             let mut ui = self.ui.borrow_mut();
+            let t = skip_header(&ui.rows, t, !matches!(vk as i32, VK_UP | VK_PRIOR)); // the section headings are no rows to land on
             ui.sel = Some(ui.rows[t].key.clone());
             // держим выбранную строку в видимой области
             if let Some(lay) = ui.lay.clone() {
@@ -1413,7 +1417,7 @@ impl App {
         let esc = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
         let mut out = String::from("\u{feff}");
         out += &columns(ui.page).iter().map(|c| esc(c.title)).collect::<Vec<_>>().join(";");
-        for r in &ui.rows {
+        for r in ui.rows.iter().filter(|r| !r.header) {
             out += "\r\n";
             out += &r.cells.iter().map(|c| esc(c)).collect::<Vec<_>>().join(";");
         }

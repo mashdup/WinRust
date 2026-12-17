@@ -25,12 +25,6 @@ pub(crate) fn install_order<'a, I: Iterator<Item = usize>>(
     Ok(indices)
 }
 
-/// The "Express" choice of the window: the recommended components (not the Explorer replacement, never the extras), and
-/// everything already installed stays (express never removes anything).
-pub(crate) fn express_pick(name: &str, bulk: bool, installed: bool) -> bool {
-    installed || (bulk && selected_by_default(name, false))
-}
-
 /// What the window's button does with the switches: (to remove, to install). A switch says "I want this installed", so
 /// only the difference is touched. `rows` is in install order; removal runs backwards (rust-explorer before topbar).
 pub(crate) fn plan(rows: &[usize], installed: impl Fn(usize) -> bool, wanted: impl Fn(usize) -> bool) -> (Vec<usize>, Vec<usize>) {
@@ -48,7 +42,8 @@ pub(crate) fn linked(name: &str, on: bool) -> Option<(&'static str, bool)> {
     }
 }
 
-/// Safe Mode adds independent tools on a fresh install and only updates those tools on an existing one.
+/// The window's "Recommended" choice: the tools that replace nothing. (the ones to add, true when all of them are
+/// already there and the list is the installed ones instead).
 pub(crate) fn safe_plan<'a>(components: impl IntoIterator<Item = (usize, &'a str, bool)>) -> (Vec<usize>, bool) {
     let mut add = Vec::new();
     let mut installed = Vec::new();
@@ -102,21 +97,12 @@ mod tests {
     }
 
     #[test]
-    fn express_installs_the_safe_set_and_keeps_what_is_there() {
-        assert!(express_pick("topbar", true, false));
-        assert!(!express_pick(RUST_EXPLORER, true, false), "Explorer is replaced only on request");
-        assert!(express_pick(RUST_EXPLORER, true, true), "an installed one is not removed");
-        assert!(!express_pick("purge", false, false) && !express_pick("debloat", false, false), "extras never by default");
-        assert!(express_pick("debloat", false, true));
-    }
-
-    #[test]
     fn existing_rust_explorer_is_selected_for_gui_updates() {
         assert!(selected_by_default(RUST_EXPLORER, true));
     }
 
     #[test]
-    fn safe_mode_only_adds_or_updates_the_independent_tools() {
+    fn recommended_only_adds_the_tools_that_replace_nothing() {
         let names = [
             "rust-search", "rtaskmgr-win32", "topbar", RUST_EXPLORER, "wiztree", "photoview",
             "rust-settings", "debloat", "purge", "future-plugin",

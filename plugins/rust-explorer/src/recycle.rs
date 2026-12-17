@@ -2,7 +2,7 @@
 //! and restores / deletes by moving or removing the $R files, so it works without Explorer. It looks like the file
 //! manager: a painted header (bin icon, title, summary, search box, pill buttons) over a list whose rows are drawn by hand.
 #![allow(unsafe_op_in_unsafe_fn)] // Win32 calls throughout, as in main.rs
-use super::{icon_of, menu, put, size_text, ui, w, warn, SORT_ASC, SORT_COL};
+use super::{icon_of, menu, name_cmp, put, size_text, ui, w, warn, SORT_ASC, SORT_COL};
 use std::{cell::{Cell, RefCell}, fs, io, path::{Path, PathBuf}, ptr, sync::atomic::Ordering::Relaxed};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL}, Shell::*, WindowsAndMessaging::*}};
 use winrust_common::{style::mix, t, tf};
@@ -153,10 +153,10 @@ fn remove_all(p: &Path) -> io::Result<()> {
 
 /// Orders the items by the sorted column: 0 name, 1 original folder, 2 date deleted, 3 size.
 fn sort(v: &mut [Item], col: usize, asc: bool) {
-    let name = |i: &Item| i.orig.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let dir = |i: &Item| i.orig.parent().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let name = |i: &Item| i.orig.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = |i: &Item| i.orig.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     v.sort_by(|a, b| {
-        let o = match col { 1 => dir(a).cmp(&dir(b)), 2 => a.deleted.cmp(&b.deleted), 3 => a.size.cmp(&b.size), _ => name(a).cmp(&name(b)) };
+        let o = match col { 1 => name_cmp(&dir(a), &dir(b)), 2 => a.deleted.cmp(&b.deleted), 3 => a.size.cmp(&b.size), _ => name_cmp(&name(a), &name(b)) };
         if asc { o } else { o.reverse() }
     });
 }
@@ -328,13 +328,22 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
         }
         CDDS_ITEMPREPAINT => {
             let i = cd.nmcd.dwItemSpec;
-            let row = ITEMS.with_borrow_mut(|v| {
-                let it = v.get_mut(i)?;
-                if it.icon < 0 { it.icon = icon_of(&it.orig, it.dir); }
+            let row = ITEMS.with(|c| {
+                let v = c.try_borrow().ok()?;
+                let it = v.get(i)?;
+                let fetch = (it.icon < 0).then(|| (it.orig.clone(), it.dir));
                 let name = it.orig.file_name().map_or_else(|| it.orig.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
-                Some((name, it.orig.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), it.deleted, it.size, it.icon))
+                Some((name, it.orig.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), it.deleted, it.size, it.icon, fetch))
             });
-            let Some((name, from, deleted, size, icon)) = row else { return CDRF_DODEFAULT as isize };
+            let Some((name, from, deleted, size, mut icon, fetch)) = row else { return CDRF_DODEFAULT as isize };
+            if let Some((orig, dir)) = fetch {
+                icon = icon_of(&orig, dir);
+                ITEMS.with(|c| if let Ok(mut v) = c.try_borrow_mut() {
+                    if let Some(it) = v.get_mut(i).filter(|it| it.orig == orig && it.dir == dir && it.icon < 0) {
+                        it.icon = icon;
+                    }
+                });
+            }
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             put(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
             let b = CreateSolidBrush(ui::listbg());

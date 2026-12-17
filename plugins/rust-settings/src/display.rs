@@ -79,6 +79,11 @@ pub fn monitor_names() -> Vec<String> {
     v
 }
 
+/// The monitor device path of the selected display (see `winrust_common::bar_displays`); None for the main display.
+pub fn selected_key() -> Option<String> {
+    selected().filter(|s| !s.1).and_then(|s| winrust_common::bar_displays::monitor_key(&s.0))
+}
+
 /// Index of the display the rows act on.
 pub fn selected_index() -> usize {
     SEL.get() % attached().len().max(1)

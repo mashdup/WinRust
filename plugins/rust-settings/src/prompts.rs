@@ -191,6 +191,28 @@ pub(super) unsafe fn wifi_click(hwnd: HWND, n: wifi::Net) {
 /// Right click on a saved network: disconnect / connect, forget.
 pub(super) unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
     unsafe {
+        let device = APP.with_borrow(|a| {
+            (x >= a.dpi * SIDE / 96).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
+                Row::Item(name, _, Cmd::BtDevice(id)) => Some((name.clone(), id.clone())),
+                _ => None,
+            })
+        });
+        if let Some((name, id)) = device {
+            let (on, remove) = (wide(t!("Подключить", "Connect", ja: "接続", pt: "Conectar", zh: "连接", es: "Conectar", de: "Verbinden", fr: "Connecter", tr: "Bağlan", tw: "連線")), wide(t!("Удалить устройство", "Remove device", ja: "デバイスを削除", pt: "Remover dispositivo", zh: "删除设备", es: "Quitar dispositivo", de: "Gerät entfernen", fr: "Supprimer l’appareil", tr: "Cihazı kaldır", tw: "移除裝置")));
+            let m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, 1, on.as_ptr());
+            AppendMenuW(m, MF_STRING, 2, remove.as_ptr());
+            let mut pt = POINT { x, y };
+            ClientToScreen(hwnd, &mut pt);
+            let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+            DestroyMenu(m);
+            match cmd {
+                1 => bt::connect(name, ping),
+                2 => bt::unpair(id, ping),
+                _ => {}
+            }
+            return;
+        }
         let hit = APP.with_borrow(|a| {
             (x >= a.dpi * SIDE / 96).then(|| row_at_scrolled(a, y)).flatten().and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
                 Row::Wifi(n, _) if n.profile.is_some() => Some(n.clone()),

@@ -48,6 +48,7 @@ enum Act {
     Settings(&'static str),
     Menu(u8),
     MenuClose(u8), // the × of a closable menu row
+    MenuHead, // the menu's header when the caller gave it an action (#713)
     CalPrev,
     CalNext,
     CalToday,
@@ -95,6 +96,7 @@ struct AppEntry {
     is_store: bool,
     is_group: bool,
     loose: bool,
+    group: Option<String>, // the folder row it is listed under: its Start menu folder, or Windows Tools
 }
 
 impl AppEntry {
@@ -104,7 +106,8 @@ impl AppEntry {
         let path_str = wstr(&path);
         let is_store = path_str.starts_with("shell:");
         let is_group = path_str.starts_with(GROUP);
-        Self { name, lower, initials, path, path_str, is_store, is_group, loose }
+        let group = group_of(&path_str).map(str::to_string);
+        Self { name, lower, initials, path, path_str, is_store, is_group, loose, group }
     }
 }
 
@@ -124,6 +127,7 @@ pub(crate) static APP_NAMES: Mutex<Option<(std::collections::HashMap<String, Str
 static LNK_SEEN: Mutex<Option<std::collections::HashMap<Vec<u16>, (String, bool)>>> = Mutex::new(None);
 const ROWS: usize = 10;
 const WM_APP_ICON: u32 = WM_APP + 20;
+const ICON_TIMER: usize = 7; // icons that finished loading are shown together, not with a repaint each
 const WM_APP_APPS: u32 = WM_APP + 21;
 const ICON_CACHE_CAP: usize = 1024; // every Start entry is pre-warmed now: the cache must hold the whole list
 
@@ -174,6 +178,7 @@ thread_local! {
     static CONFIRM: Cell<i32> = const { Cell::new(-1) };
     static FIN: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // where the open flyout rests
     static FIN_TOP: Cell<bool> = const { Cell::new(false) }; // fixed top rather than fixed bottom on resize
+    static ICON_WAIT: Cell<bool> = const { Cell::new(false) }; // ICON_TIMER runs on the open panel
     static T0: Cell<u64> = const { Cell::new(0) }; // when it started opening
     static JUST: RefCell<(String, u64)> = const { RefCell::new((String::new(), 0)) }; // the app pinned last and when: its row pulses
     static GHOST: Cell<(HWND, u64, (i32, i32))> = const { Cell::new((null_mut(), 0, (0, 0))) }; // the closing flyout: window, start, position
@@ -479,7 +484,11 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
         }
         Kind::Menu => {
             let rows = menu_rows().0;
-            let mut v: Vec<_> = rows.iter().enumerate().map(|(i, &(t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))).collect();
+            let mut v = Vec::with_capacity(rows.len() + 1);
+            if MHEAD.with_borrow(|h| h.is_some()) && MHEAD_ACT.with_borrow(|a| a.is_some()) {
+                v.push((menu_head_rect(w), Act::MenuHead));
+            }
+            v.extend(rows.iter().enumerate().map(|(i, &(t, b))| (r(6, t, w - 6, b), Act::Menu(i as u8))));
             // after the rows: the × wins over the row it sits on
             MITEMS.with_borrow(|m| {
                 let closable = rows.iter().enumerate().filter(|(i, _)| m.get(*i).is_some_and(|it| it.close));
@@ -571,9 +580,11 @@ impl MItem {
 }
 
 type Pick = Box<dyn FnOnce(usize)>;
+type Action = Box<dyn FnOnce()>;
 thread_local! {
     static MITEMS: RefCell<Vec<MItem>> = const { RefCell::new(Vec::new()) };
     static MHEAD: RefCell<Option<(HICON, &'static str, String, String)>> = const { RefCell::new(None) }; // icon (or a glyph when null), title, subtitle
+    static MHEAD_ACT: RefCell<Option<Action>> = const { RefCell::new(None) }; // runs when the menu's header is clicked (#713)
     static MPICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
     static MCLOSE: RefCell<Option<Pick>> = const { RefCell::new(None) }; // gets the index of a closable row whose × was clicked
     static MKEYS: RefCell<(String, Vec<&'static str>)> = const { RefCell::new((String::new(), Vec::new())) };
@@ -805,7 +816,13 @@ pub fn toggle(k: Kind) {
                 let empty = APPS.lock().unwrap().is_empty();
                 let stale = now_ms().saturating_sub(LAST_APPS_LOAD.load(Relaxed)) >= 60_000;
                 if empty || stale {
-                    std::thread::spawn(load_apps); // refresh at most once a minute, never blocking Start open
+                    // refresh at most once a minute, never blocking Start open and not while it slides in
+                    std::thread::spawn(move || {
+                        if !empty {
+                            std::thread::sleep(std::time::Duration::from_millis(400));
+                        }
+                        load_apps();
+                    });
                 }
             }
             _ => {}
@@ -851,6 +868,7 @@ pub fn toggle(k: Kind) {
         FIN.set((x, fy));
         FIN_TOP.set(at_top());
         T0.set(now_ms());
+        ICON_WAIT.set(false);
         if !glass {
             SetWindowRgn(hw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(16), rr(16)), 1);
         }
@@ -1007,6 +1025,8 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         Act::Outputs => output_menu(true),
         Act::Menu(i) => {
             close();
+            MCLOSE.take();
+            MHEAD_ACT.take();
             if let Some(pick) = MPICK.take() {
                 pick(i as usize);
             }
@@ -1014,8 +1034,17 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         Act::MenuClose(i) => {
             close();
             MPICK.take();
+            MHEAD_ACT.take();
             if let Some(shut) = MCLOSE.take() {
                 shut(i as usize);
+            }
+        }
+        Act::MenuHead => {
+            close_now(); // drop the menu at once so its fade does not sit over what the header opens (#713)
+            MPICK.take();
+            MCLOSE.take();
+            if let Some(act) = MHEAD_ACT.take() {
+                act();
             }
         }
         Act::Settings(u) => {
@@ -1683,6 +1712,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
         WM_APP_ICON => {
+            if !ICON_WAIT.replace(true) {
+                SetTimer(hw, ICON_TIMER, 60, None);
+            }
+        }
+        WM_TIMER if wp == ICON_TIMER => {
+            KillTimer(hw, ICON_TIMER);
+            ICON_WAIT.set(false);
             if drain_ready_icons() {
                 InvalidateRect(hw, null(), 0);
             }
@@ -1891,6 +1927,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 });
                 if let Some(i) = hit {
                     close();
+                    MHEAD_ACT.take();
                     if let Some(pick) = MPICK.take() {
                         pick(i);
                     }
@@ -1962,10 +1999,58 @@ mod group_tests {
         let p = |s: &str| format!(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\{s}");
         assert_eq!(super::group_of(&p(r"Git\Git Bash.lnk")), Some("Git"));
         assert_eq!(super::group_of(&p("Paint.lnk")), None);
-        let paths = vec!["group:Git".to_string(), p(r"Git\Git Bash.lnk"), p(r"Git\Git GUI.lnk"), p("Paint.lnk"), p(r"Solo\Solo.lnk")];
-        assert_eq!(super::grouped(&paths, vec![], ""), [0, 3, 4]); // a folder with one app has no row: the app is listed
-        assert_eq!(super::grouped(&paths, vec![], "Git"), [0, 1, 2, 3, 4]);
-        assert_eq!(super::grouped(&paths, vec![3], ""), [3, 0, 4]);
+        let paths = ["group:Git".to_string(), p(r"Git\Git Bash.lnk"), p(r"Git\Git GUI.lnk"), p("Paint.lnk"), p(r"Solo\Solo.lnk")];
+        let keys: Vec<(Option<&str>, Option<&str>)> = paths.iter().map(|p| (super::group_of(p), p.strip_prefix(super::GROUP))).collect();
+        assert_eq!(super::grouped(&keys, vec![], ""), [0, 3, 4]); // a folder with one app has no row: the app is listed
+        assert_eq!(super::grouped(&keys, vec![], "Git"), [0, 1, 2, 3, 4]);
+        assert_eq!(super::grouped(&keys, vec![3], ""), [3, 0, 4]);
+        // an entry listed under another folder than its own (a Windows tool): it opens with that folder's row
+        let keys = [(None, Some("Windows Tools")), (Some("Windows Tools"), None), (Some("Windows Tools"), None), (None, None)];
+        assert_eq!(super::grouped(&keys, vec![], ""), [0, 3]);
+        assert_eq!(super::grouped(&keys, vec![], "Windows Tools"), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn the_list_leaves_out_what_windows_start_leaves_out() {
+        use super::Shown::*;
+        let w = r"c:\windows";
+        let lnk = |f, n, t| super::shown_like_windows(f, n, t, w, true); // a shortcut of the Start menu folders
+        let item = |f, n, t| super::shown_like_windows(f, n, t, w, false); // an Apps folder item or one of our own entries
+        // apps stay, wherever they sit
+        assert_eq!(lnk(None, "Bitwarden", r"c:\users\a\appdata\local\programs\bitwarden\bitwarden.exe"), App);
+        assert_eq!(lnk(Some("VideoLAN"), "VLC media player", r"c:\program files\videolan\vlc\vlc.exe"), App);
+        assert_eq!(item(None, "Calculator", "microsoft.windowscalculator_8wekyb3d8bbwe!app"), App);
+        assert_eq!(lnk(None, "Office", ""), App); // an advertised shortcut names no file
+        // ... also when they start a program of the Windows folder
+        assert_eq!(lnk(Some("Accessibility"), "Magnifier", r"c:\windows\system32\magnify.exe"), App);
+        assert_eq!(lnk(Some("Visual Studio 2026"), "Developer Command Prompt for VS", r"c:\windows\system32\cmd.exe"), App);
+        assert_eq!(lnk(None, "WSL", r"c:\windows\system32\wsl.exe"), App);
+        // manuals, web links, installers and uninstallers go
+        assert_eq!(lnk(Some("PuTTY (64-bit)"), "PuTTY Manual", r"c:\program files\putty\putty.chm"), No);
+        assert_eq!(lnk(Some("Python 3.12"), "Python 3.12 Manuals (64-bit)", r"c:\python312\doc\html\index.html"), No);
+        assert_eq!(item(Some("VideoLAN"), "Release Notes", r"{6d809377-6af0-444b-8957-a3773f02200e}\videolan\vlc\news.txt"), No);
+        assert_eq!(item(None, "Node.js website", "https://nodejs.org/"), No);
+        assert_eq!(item(None, "Nsight Redistributable", r"c:\programdata\nvidia\nsight.msi"), No);
+        assert_eq!(lnk(Some("ONLYOFFICE"), "Uninstall", r"c:\program files\onlyoffice\unins000.exe"), No);
+        assert_eq!(lnk(Some("Startup"), "Steam", r"c:\program files\steam\steam.exe"), No);
+        assert_eq!(lnk(None, "Administrative Tools", ""), No);
+        assert_eq!(item(None, "Windows Tools", "microsoft.windows.administrativetools"), No); // the folder row stands for it
+        // Windows' own tools: in Windows Tools
+        assert_eq!(lnk(Some("Administrative Tools"), "Services", r"c:\windows\system32\services.msc"), Tool);
+        assert_eq!(lnk(Some("System Tools"), "Command Prompt", r"c:\windows\system32\cmd.exe"), Tool);
+        assert_eq!(lnk(Some("Windows PowerShell"), "Windows PowerShell", r"c:\windows\system32\windowspowershell\v1.0\powershell.exe"), Tool);
+        assert_eq!(item(None, "Component Services", r"{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}\comexp.msc"), Tool);
+        assert_eq!(item(None, "Programs and Features", r"c:\windows\system32\appwiz.cpl"), Tool);
+        assert_eq!(item(None, "Windows App", r"c:\windowsapps\app.exe"), App); // "c:\windows" is not a prefix of "c:\windowsapps"
+    }
+
+    #[test]
+    fn apps_folder_ids_name_their_file() {
+        assert_eq!(super::apps_folder_target(r"C:\Tools\x.EXE").as_deref(), Some(r"c:\tools\x.exe"));
+        assert_eq!(super::apps_folder_target("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), None);
+        assert_eq!(super::apps_folder_target("electron.app.Bitwarden"), None);
+        let win = std::env::var("SystemRoot").unwrap().to_lowercase();
+        assert_eq!(super::apps_folder_target(r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\cmd.exe"), Some(format!(r"{win}\system32\cmd.exe")));
     }
 }
 
@@ -2080,6 +2165,26 @@ mod tests {
             assert!(hit == Some(Act::Menu(i)), "the rest of the row still activates the window");
         }
         assert!(at(Act::MenuClose(2)).is_none(), "only window rows");
+        MITEMS.set(Vec::new());
+    }
+
+    #[test]
+    fn menu_header_is_only_clickable_with_an_action() {
+        use super::{act_at, rects, Act, MItem, MHEAD, MHEAD_ACT, MITEMS};
+        use std::ptr::null_mut;
+        MITEMS.set(vec![MItem::new("New window")]);
+        MHEAD.set(Some((null_mut(), "", "App".into(), "Running".into())));
+        MHEAD_ACT.set(None);
+        assert!(rects(Kind::Menu).iter().all(|(_, a)| *a != Act::MenuHead), "plain header is not a hit target");
+        MHEAD_ACT.set(Some(Box::new(|| {})));
+        let rs = rects(Kind::Menu);
+        let head = rs.iter().find(|(_, a)| *a == Act::MenuHead).unwrap().0;
+        let row = rs.iter().find(|(_, a)| *a == Act::Menu(0)).unwrap().0;
+        assert!(head.bottom < row.top, "header stays above the first item");
+        assert!(act_at(Kind::Menu, (head.left + head.right) / 2, (head.top + head.bottom) / 2).map(|a| a.1) == Some(Act::MenuHead));
+        MHEAD.set(None);
+        assert!(rects(Kind::Menu).iter().all(|(_, a)| *a != Act::MenuHead), "no header, no target");
+        MHEAD_ACT.set(None);
         MITEMS.set(Vec::new());
     }
 

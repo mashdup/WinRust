@@ -11,15 +11,22 @@ thread_local! {
     pub(super) static BCTX: std::cell::Cell<BucketCtx> = const { std::cell::Cell::new(BucketCtx { today: 0, off: 0, week_start: 0, last_week_start: 0, month_start: 0, prev_month_start: 0, year_start: 0 }) };
 }
 
+/// Explorer's own name order, `StrCmpLogicalW`: numbers count by value, so "2" comes before "10" and "1-9" before "1-10".
+pub(super) fn name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (x, y) = (wide(a), wide(b));
+    (unsafe { windows_sys::Win32::UI::Shell::StrCmpLogicalW(x.as_ptr(), y.as_ptr()) }).cmp(&0)
+}
+
 /// Folders first (unless "Folders first" is off in the folder's menu, #162); inside each group by the column (0 name, 1 size, 2 modified), ties by name.
 /// With `grouped` the rows are then ordered by date bucket, so each date heading is followed by its files.
 pub(super) fn sort_rows(rows: &mut [Row], col: usize, asc: bool, grouped: bool) {
-    let key = |r: &Row| r.name.rsplit('\\').next().unwrap_or("").to_lowercase();
+    fn key(r: &Row) -> &str { r.name.rsplit('\\').next().unwrap_or("") }
     let mixed = !desk() && mixed_marker().exists();
     rows.sort_by(|a, b| {
-        let o = match col { 1 => a.time.cmp(&b.time), 2 => type_text(&a.name, a.dir).cmp(&type_text(&b.name, b.dir)), 3 => a.size.cmp(&b.size), _ => key(a).cmp(&key(b)) };
+        let o = match col { 1 => a.time.cmp(&b.time), 2 => type_text(&a.name, a.dir).cmp(&type_text(&b.name, b.dir)), 3 => a.size.cmp(&b.size), _ => name_cmp(key(a), key(b)) };
         let dirs = if mixed { std::cmp::Ordering::Equal } else { (!a.dir).cmp(&!b.dir) };
-        dirs.then(if asc { o } else { o.reverse() }).then_with(|| key(a).cmp(&key(b)))
+        dirs.then(if asc { o } else { o.reverse() }).then_with(|| name_cmp(key(a), key(b)))
     });
     // grouped by date: the groups are contiguous (the stable sort keeps the order above inside each one)
     if grouped {
@@ -482,6 +489,7 @@ pub(super) fn list_view(list: HWND, drives: bool) {
         ui::row_height(list, !thumbs);
         put(list, LVM_SETVIEW, mode as usize, 0);
     }
+    if thumbs { unsafe { ui::thumb_spacing(list) }; } // labels and cell height follow this folder's names
 }
 
 pub(super) fn reload(h: HWND) { load(h, cur_dir()); }

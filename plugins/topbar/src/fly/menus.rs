@@ -64,6 +64,7 @@ pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items:
     }
     MITEMS.set(items);
     MHEAD.set(head);
+    MHEAD_ACT.set(None);
     MPICK.set(Some(Box::new(pick)));
     MCLOSE.set(None);
     MKEYS.set((String::new(), Vec::new()));
@@ -74,6 +75,15 @@ pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items:
 /// What the × of a closable row of the menu just opened does: gets that row's index. The menu closes, nothing is picked.
 pub fn menu_closer(close: impl FnOnce(usize) + 'static) {
     MCLOSE.set(Some(Box::new(close)));
+}
+
+/// What clicking the header of the menu just opened does (nothing unless set). The menu closes immediately, nothing is picked.
+pub fn menu_header(act: impl FnOnce() + 'static) {
+    MHEAD_ACT.set(Some(Box::new(act)));
+}
+
+pub(super) fn menu_head_rect(w: i32) -> RECT {
+    r(6, 6, w - 6, MHEAD_H)
 }
 
 /// The × of a closable menu row, at its right end (logical px; the row runs from `t` to `b`).

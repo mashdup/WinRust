@@ -304,7 +304,8 @@ pub fn load_apps() {
             let p = e.path();
             if p.is_dir() && depth < 4 {
                 walk(&p, depth + 1, out);
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk") || x.eq_ignore_ascii_case("appref-ms")) {
+                // .appref-ms: a ClickOnce app's Start entry (it has no .lnk, and the Apps folder ids below skip it)
                 let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
                 let entry = AppEntry::new(name, wide(&p.to_string_lossy()), false);
                 if !entry.lower.contains("uninstall") {
@@ -317,6 +318,19 @@ pub fn load_apps() {
     for (var, sub) in [("ProgramData", r"Microsoft\Windows\Start Menu\Programs"), ("APPDATA", r"Microsoft\Windows\Start Menu\Programs")] {
         if let Some(b) = std::env::var_os(var) {
             walk(&PathBuf::from(b).join(sub), 0, &mut v);
+        }
+    }
+    let like = crate::opt(crate::Opt::StartAll) == 0;
+    // like Windows' Start: a shortcut the Apps folder also lists (by its target) is one entry, under the Apps folder's name
+    // ("Magnify.lnk" is "Magnifier"). Only a target that one shortcut alone has: several command prompts all point at cmd.exe
+    let mut by_target = std::collections::HashMap::<String, Option<usize>>::new();
+    if like {
+        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } // shortcut targets are read through COM
+        for (i, a) in v.iter().enumerate() {
+            let t = unsafe { lnk_target(&a.path) };
+            if !t.is_empty() {
+                by_target.entry(t).and_modify(|e| *e = None).or_insert(Some(i));
+            }
         }
     }
     // what each app is called, for the dock: a shortcut's name by the exe it starts (one without arguments first, then
@@ -343,6 +357,13 @@ pub fn load_apps() {
     let have: HashSet<String> = v.iter().map(|a| a.lower.clone()).collect();
     for (name, id) in folder {
         let ok = id.contains('!') || has_exe_suffix(&id) || id.starts_with("Microsoft.Windows."); // apps, not docs / web links
+        if let Some(i) = apps_folder_target(&id).and_then(|t| by_target.get(&t).copied().flatten()) {
+            if v[i].name != name {
+                let path = v[i].path.clone();
+                v[i] = AppEntry::new(name, path, false);
+            }
+            continue;
+        }
         if ok {
             let entry = AppEntry::new(name, wide(&format!(r"shell:AppsFolder\{id}")), false);
             if !have.contains(&entry.lower) && !entry.lower.contains("uninstall") {
@@ -365,24 +386,54 @@ pub fn load_apps() {
     if std::env::var_os("ProgramFiles").is_some_and(|p| PathBuf::from(p).join(r"wintools\wintools.exe").is_file()) {
         v.retain(|a| !replaced_by_wintools(&a.path_str));
     }
+    // what Windows' own Start lists: no manuals, web links, installers or uninstallers; its own tools in one Windows Tools folder
+    if like {
+        let windir = std::env::var("SystemRoot").unwrap_or_default().to_lowercase();
+        v.retain_mut(|a| {
+            let shortcut = a.path_str.to_lowercase().ends_with(".lnk");
+            let target = if let Some(id) = a.path_str.strip_prefix(r"shell:AppsFolder\") {
+                id.to_lowercase()
+            } else if shortcut {
+                unsafe { lnk_target(&a.path) }
+            } else {
+                a.path_str.to_lowercase()
+            };
+            match shown_like_windows(a.group.as_deref(), &a.name, &target, &windir, shortcut) {
+                Shown::No => false,
+                Shown::Tool => { a.group = Some(windows_tools().to_string()); true }
+                Shown::App => true,
+            }
+        });
+    }
     v.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
     v.dedup_by(|a, b| a.lower == b.lower);
     // a row for every Start menu folder with several apps in it (#273): "group:<folder>" opens and closes it
     let mut count = std::collections::BTreeMap::<String, u32>::new();
-    v.iter().filter_map(|a| group_of(&a.path_str).map(str::to_string)).for_each(|g| *count.entry(g).or_default() += 1);
+    v.iter().filter_map(|a| a.group.clone()).for_each(|g| *count.entry(g).or_default() += 1);
     v.extend(count.into_iter().filter(|c| c.1 > 1).map(|(g, _)| { let id = wide(&format!("{GROUP}{g}")); AppEntry::new(g, id, false) }));
     v.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
     // Pre-warm every app icon so opening Start and scrolling down shows icons at once: warming only the first
     // screenful left the rows below it iconless until the worker caught up (a screenshot taken right after
     // scrolling caught blank rows).
     let px = icon_px().max(16);
-    let warm: Vec<Vec<u16>> = v.iter().filter(|a| !a.is_group).map(|a| a.path.clone()).collect();
     let born = v.iter().filter(|a| !a.is_group).map(|a| (a.path_str.clone(), born_of(&a.path_str))).filter(|b| b.1 > 0).collect();
     *BORN.lock().unwrap() = Some(born);
-    *APPS.lock().unwrap() = v;
-    APPS_GEN.fetch_add(1, Release);
+    // Only what was not there before: queueing the whole list again made the first Start after a minute reload every icon
+    // and repaint itself whole for each of them, in the middle of its own animation.
+    let mut apps = APPS.lock().unwrap();
+    let same = apps.len() == v.len() && apps.iter().zip(&v).all(|(a, b)| a.name == b.name && a.path == b.path);
+    let had: HashSet<&[u16]> = apps.iter().map(|a| a.path.as_slice()).collect();
+    let warm: Vec<Vec<u16>> = v.iter().filter(|a| !a.is_group && !had.contains(a.path.as_slice())).map(|a| a.path.clone()).collect();
+    if !same {
+        *apps = v;
+        APPS_GEN.fetch_add(1, Release);
+    }
+    drop(apps);
     LAST_APPS_LOAD.store(unsafe { now_ms() }, Relaxed);
     APPS_LOADING.store(false, Release);
+    if same {
+        return;
+    }
     for path in warm {
         enqueue_icon(path, px);
     }
@@ -405,18 +456,83 @@ pub(super) fn group_of(path: &str) -> Option<&str> {
     path.split_once(r"\Start Menu\Programs\")?.1.split_once('\\').map(|p| p.0)
 }
 
+/// What Windows' own Start does with an entry of the list.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Shown {
+    App,
+    Tool, // one of Windows' own tools: in the Windows Tools folder, as Windows 11 keeps them
+    No,   // a manual, web link, installer or uninstaller: Windows' Start does not list it
+}
+
+/// The folder row Windows 11 has in place of Administrative Tools, Accessories, System Tools and Windows PowerShell.
+pub(super) fn windows_tools() -> &'static str {
+    t!("Инструменты Windows", "Windows Tools", ja: "Windows ツール", pt: "Ferramentas do Windows", zh: "Windows 工具", es: "Herramientas de Windows", de: "Windows-Tools", fr: "Outils Windows", tr: "Windows Araçları", tw: "Windows 工具", ko: "Windows 도구")
+}
+
+/// How Windows' own Start shows an entry. `folder`: its Start menu folder (None at the top), `target`: what it opens, in lower
+/// case (the Apps folder id when it has no shortcut, "" when the shortcut names no file), `windir`: %SystemRoot% in lower case,
+/// `shortcut`: the entry is a .lnk of the Start menu folders.
+pub(super) fn shown_like_windows(folder: Option<&str>, name: &str, target: &str, windir: &str, shortcut: bool) -> Shown {
+    const TOOLS: [&str; 7] = ["administrative tools", "accessories", "system tools", "windows powershell", "windows accessories", "windows administrative tools", "windows system"];
+    const NOT_APPS: [&str; 16] = ["txt", "rtf", "pdf", "chm", "hlp", "htm", "html", "md", "doc", "docx", "xps", "log", "ini", "nfo", "msi", "url"];
+    let folder = folder.map(str::to_lowercase);
+    if folder.as_deref().is_some_and(|f| f == "startup" || f == "maintenance") {
+        return Shown::No;
+    }
+    let t = target.trim_matches('"');
+    let file = t.rsplit(['\\', '/']).next().unwrap_or(t);
+    let doc = file.rsplit_once('.').is_some_and(|(_, ext)| NOT_APPS.contains(&ext));
+    if t.starts_with("http://") || t.starts_with("https://") || doc || file.starts_with("unins") {
+        return Shown::No; // unins000.exe, uninstall.exe, uninst.exe
+    }
+    if (folder.is_none() && name.eq_ignore_ascii_case("Administrative Tools")) || t == "microsoft.windows.administrativetools" {
+        return Shown::No; // the shortcut and the Apps folder item for the folder that the Windows Tools row stands for
+    }
+    if folder.as_deref().is_some_and(|f| TOOLS.contains(&f)) {
+        return Shown::Tool; // the old folders of Windows' tools
+    }
+    // Windows' programs the Apps folder lists without any shortcut (Services, Print Management, the Control Panel items), by
+    // path or by its known-folder ids (System32, SysWOW64, Windows). A shortcut keeps its place: a Visual Studio prompt is cmd.exe,
+    // WSL and Windows Sandbox sit in the Windows folder too, and Windows' Start lists them as apps.
+    const WIN_IDS: [&str; 3] = [r"{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}\", r"{d65231b0-b2f1-4857-a4ce-a8e7c6ea7d27}\", r"{f38bf404-1d43-42f2-9305-67de0b28fc23}\"];
+    let in_windir = !windir.is_empty() && t.strip_prefix(windir).is_some_and(|r| r.starts_with('\\'));
+    if !shortcut && (in_windir || WIN_IDS.iter().any(|i| t.starts_with(i))) {
+        return Shown::Tool;
+    }
+    Shown::App
+}
+
+/// The file an Apps folder item of a desktop app opens, in lower case: its id is that path, often below a known folder
+/// ("{6D809377-6AF0-444B-8957-A3773F02200E}\VideoLAN\VLC\vlc.exe" is in Program Files). None for packaged apps and AUMIDs.
+pub(super) fn apps_folder_target(id: &str) -> Option<String> {
+    if id.get(1..3) == Some(r":\") {
+        return Some(id.to_lowercase());
+    }
+    let (guid, rest) = id.strip_prefix('{')?.split_once(r"}\")?;
+    let base = unsafe {
+        use windows::Win32::{System::Com::{CLSIDFromString, CoTaskMemFree}, UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath}};
+        let g = CLSIDFromString(windows::core::PCWSTR(wide(&format!("{{{guid}}}")).as_ptr())).ok()?;
+        let p = SHGetKnownFolderPath(&g, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s?
+    };
+    Some(format!(r"{base}\{rest}").to_lowercase())
+}
+
 /// The list with nothing typed: `first` (the pinned apps), then loose apps and folders A to Z; the open folder's apps under it.
-pub(super) fn grouped(paths: &[String], first: Vec<usize>, open: &str) -> Vec<usize> {
-    let has_row = |g: &str| paths.iter().any(|p| p.strip_prefix(GROUP) == Some(g));
+/// `keys[i]`: (the folder entry i is listed under, the folder whose row entry i is).
+pub(super) fn grouped(keys: &[(Option<&str>, Option<&str>)], first: Vec<usize>, open: &str) -> Vec<usize> {
+    let has_row = |g: &str| keys.iter().any(|k| k.1 == Some(g));
     let mut v = first;
     let pinned = v.len();
-    for i in 0..paths.len() {
-        if v[..pinned].contains(&i) || group_of(&paths[i]).is_some_and(has_row) {
+    for i in 0..keys.len() {
+        if v[..pinned].contains(&i) || keys[i].0.is_some_and(has_row) {
             continue;
         }
         v.push(i);
-        if let Some(g) = paths[i].strip_prefix(GROUP).filter(|g| *g == open) {
-            let own: Vec<usize> = (0..paths.len()).filter(|&k| group_of(&paths[k]) == Some(g) && !v[..pinned].contains(&k)).collect();
+        if let Some(g) = keys[i].1.filter(|g| *g == open) {
+            let own: Vec<usize> = (0..keys.len()).filter(|&k| keys[k].0 == Some(g) && !v[..pinned].contains(&k)).collect();
             v.extend(own);
         }
     }
@@ -576,21 +692,22 @@ pub(super) fn loose_worker() -> &'static (Mutex<Option<(u64, String, isize)>>, C
                     continue;
                 }
                 // straight to the service's pipe: no rs.exe process per query (and no full disk scan when the service is down)
-                let found = winrust_common::search::ask_all(&q);
+                let mut found = winrust_common::search::ask_all(&q);
+                // like Windows' Start: no loose .exe (every app folder's helpers), only the desktop's shortcuts (#610)
+                if crate::opt(crate::Opt::StartAll) == 0 {
+                    found.retain(|p| p.to_lowercase().ends_with(".lnk"));
+                }
                 if EXE_GEN.load(Relaxed) != gen_ {
                     continue;
                 }
                 let mut apps = APPS.lock().unwrap();
                 apps.retain(|a| !a.loose);
-                let mut added = false;
-                for line in found.iter().filter(|l| has_exe_suffix(l)).take(12) {
-                    let w = wide(line);
-                    if apps.iter().any(|a| a.path == w) {
-                        continue;
-                    }
-                    let name = std::path::Path::new(line).file_stem().unwrap_or_default().to_string_lossy().to_string();
+                // one row per name, no build output or temp copies, nothing Start already lists under that name
+                let listed: Vec<&str> = apps.iter().map(|a| a.lower.as_str()).collect();
+                let picked: Vec<(String, Vec<u16>)> = crate::loose::pick(&found, &listed, 12).into_iter().map(|(n, p)| (n, wide(p))).collect();
+                let added = !picked.is_empty();
+                for (name, w) in picked {
                     apps.push(AppEntry::new(name, w, true));
-                    added = true;
                 }
                 drop(apps);
                 if added {
@@ -663,7 +780,7 @@ fn filtered_all() -> (Vec<usize>, Seg) {
                 })
             })
             .collect();
-        let paths: Vec<String> = apps.iter().map(|a| a.path_str.clone()).collect();
+        let keys: Vec<(Option<&str>, Option<&str>)> = apps.iter().map(|a| (a.group.as_deref(), a.path_str.strip_prefix(GROUP))).collect();
         let mut v = v;
         if recent > 0 {
             // the macOS style: the recent apps lead the list, after what is pinned
@@ -683,7 +800,7 @@ fn filtered_all() -> (Vec<usize>, Seg) {
             seg = Seg { at: v.len(), n: first.len(), new };
             v.extend(first);
         }
-        grouped(&paths, v, &OPEN_GROUP.lock().unwrap())
+        grouped(&keys, v, &OPEN_GROUP.lock().unwrap())
     } else {
         // typed in the wrong layout: those matches come after the direct ones
         let fq = flip_layout(&q);

@@ -177,6 +177,13 @@ impl App {
         let last = ((ui.scroll + area.h() as f64) / row_h as f64).ceil() as usize + 1;
         for (i, row) in ui.rows.iter().enumerate().skip(first).take(last.saturating_sub(first)) {
             let y = area.t + i as i32 * row_h - ui.scroll as i32;
+            if row.header {
+                // a section heading: the name over the whole row, no cells
+                g.fill(R::new(area.l, y, area.r, y + row_h), th.bg);
+                g.text(R::new(xs[0] + g.px(12.0), y, area.r, y + row_h), row.cells.first().map_or("", String::as_str), Font::Semibold, th.accent);
+                g.hline(area.l, area.r, y + row_h - 1, th.border);
+                continue;
+            }
             let selected = ui.sel.as_deref() == Some(row.key.as_str());
             let hovered = matches!(ui.hit, Hit::Row(j) | Hit::Chevron(j) if j == i);
             let base = if selected { th.sel } else if hovered { th.hover } else { th.bg };
