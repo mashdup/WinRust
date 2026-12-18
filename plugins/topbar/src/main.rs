@@ -728,6 +728,12 @@ unsafe fn bar_layout(hwnd: HWND) -> Layout {
     layout(if vert() { r.bottom } else { r.right })
 }
 
+/// Screen coordinate of an empty-bar right click. The message gives a window-relative position;
+/// context_menu expects screen coordinates, which differ by the dock's left edge on a centered bar.
+fn context_menu_at(window_origin: i32, click: i32, vertical: bool, pointer_y: i32) -> i32 {
+    if vertical { pointer_y } else { window_origin + click }
+}
+
 /// Registers the bar as an appbar with explorer (again after explorer restarts: its list starts empty).
 unsafe fn appbar_new(hwnd: HWND) {
     let mut ab: APPBARDATA = zeroed();
@@ -1029,7 +1035,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 press(h);
             }
             if h == NONE && msg == WM_RBUTTONDOWN {
-                fly::context_menu(x); // right click on an empty spot
+                // context_menu takes a screen coordinate, not the click's window-relative position.
+                // On a centered dock the missing window origin shifted the menu left by the dock's left edge.
+                let screen = context_menu_at(bar_x_w().0, x, vert(), cursor().1);
+                fly::context_menu(screen); // right click on an empty spot
             } else if h >= 1 && msg == WM_RBUTTONDOWN {
                 app_menu(hwnd, h);
             } else {
@@ -1301,6 +1310,22 @@ fn main() {
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }
+    }
+}
+
+#[cfg(test)]
+mod context_menu_position_tests {
+    use super::context_menu_at;
+
+    #[test]
+    fn centered_dock_adds_its_window_origin() {
+        assert_eq!(context_menu_at(709, 291, false, 0), 1000);
+        assert_eq!(context_menu_at(0, 1000, false, 0), 1000); // a full-width bar is unchanged
+    }
+
+    #[test]
+    fn a_side_bar_uses_the_pointers_screen_y() {
+        assert_eq!(context_menu_at(0, 20, true, 415), 415);
     }
 }
 
