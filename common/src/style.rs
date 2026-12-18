@@ -819,6 +819,35 @@ pub fn set_bar_opacity(v: u8) {
     }
 }
 
+/// The material behind the bar: 0 keeps the ordinary painted background, 1 uses DWM blur, 2 uses acrylic.
+/// Kept apart from saved looks so choosing a look never silently enables an undocumented compositor effect.
+fn blur_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("bar-blur.txt"))
+}
+
+static BLUR: AtomicU8 = AtomicU8::new(0);
+static BLUR_AT: AtomicU64 = AtomicU64::new(0);
+
+pub fn bar_blur() -> u8 {
+    if now_ms().saturating_sub(BLUR_AT.load(Relaxed)) > 1000 {
+        let v = blur_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(0).min(2);
+        BLUR.store(v, Relaxed);
+        BLUR_AT.store(now_ms(), Relaxed);
+    }
+    BLUR.load(Relaxed)
+}
+
+pub fn set_bar_blur(v: u8) {
+    let v = v.min(2);
+    BLUR.store(v, Relaxed);
+    BLUR_AT.store(now_ms(), Relaxed);
+    if let Some(f) = blur_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, v.to_string());
+    }
+    broadcast();
+}
+
 /// The Dynamic Island keeps its own look: its own opacity (percent, 30..=100) and its own background colour.
 fn island_opacity_file() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("island-opacity.txt"))
@@ -862,7 +891,7 @@ pub fn island_color() -> Option<u32> {
             .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches('#'), 16).ok())
             .filter(|v| *v <= 0xFF_FFFF);
         *cache = Some((now_ms(), v.unwrap_or(0)));
-        if v.is_none() { return None; }
+        v?;
     }
     cache.as_ref().and_then(|(_, v)| (*v != 0).then_some(*v))
 }
@@ -943,6 +972,7 @@ pub fn reset_all() {
     TRAY_ALL.clear();
     set_start_left(false);
     set_alttab_per_monitor(false);
+    set_bar_blur(0);
     Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
 }
 

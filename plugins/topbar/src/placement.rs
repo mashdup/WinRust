@@ -88,15 +88,11 @@ pub(crate) unsafe fn mac_glass(hwnd: HWND) {
         liquid::release(hwnd);
         settings::apply_opacity(hwnd);
     }
-    if mac() {
-        i18n::style::set_glass(hwnd, 0, None);
-        let none = 0xFFFF_FFFEu32; // DWMWA_COLOR_NONE: the glass draws its own rim
-        DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
-    } else {
-        i18n::style::set_glass(hwnd, 0, None);
-        let none = 0xFFFF_FFFFu32; // DWMWA_COLOR_DEFAULT
-        DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
-    }
+    // Oxid draws its own glass. The optional bar material is applied by material.rs after this cleanup;
+    // both it and the ordinary painter need DWM's default border rather than Oxid's custom rim.
+    i18n::style::set_glass(hwnd, 0, None);
+    let none = if mac() { 0xFFFF_FFFEu32 } else { 0xFFFF_FFFFu32 }; // DWMWA_COLOR_NONE / DEFAULT
+    DwmSetWindowAttribute(hwnd, 34, &none as *const u32 as _, 4);
 }
 
 /// How far from its screen edge the bar may sit after ABM_QUERYPOS (room left for other appbars). Explorer sometimes answers

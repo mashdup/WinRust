@@ -149,6 +149,7 @@ pub(crate) unsafe fn sync() {
     }
     for (w, m) in bars() {
         apply_opacity(w);
+        material::apply(w);
         let b = bar_rect(m, height(), at_top());
         SetWindowPos(w, HWND_TOPMOST, b[0], b[1], b[2] - b[0], b[3] - b[1], SWP_NOACTIVATE);
         set_work_area(rect(wanted_work(m)));
@@ -201,6 +202,7 @@ pub(crate) unsafe fn invalidate() {
 /// Removes the bars and gives their strips back.
 pub(crate) unsafe fn release() {
     for (w, _) in BARS.take() {
+        material::forget(w);
         DestroyWindow(w);
     }
     restore_work_areas();
@@ -392,13 +394,14 @@ unsafe fn hit(w: HWND, x: i32) -> i32 {
 }
 
 unsafe fn paint(hwnd: HWND) {
+    let material = material::apply(hwnd);
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
     GetClientRect(hwnd, &mut cr);
     let alpha = bar_alpha();
     let dc = CreateCompatibleDC(wdc);
-    let (bmp, bits) = back_buffer(wdc, cr.right, cr.bottom, alpha < 255);
+    let (bmp, bits) = back_buffer(wdc, cr.right, cr.bottom, material || alpha < 255);
     let old = SelectObject(dc, bmp);
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_txt, f_small, _, f_bold] = bar_fonts();
@@ -498,7 +501,12 @@ unsafe fn paint(hwnd: HWND) {
     SelectObject(dc, f_small);
     text(dc, &dt, RECT { top: mid - sc(1), ..cb }, mix(pal().dim, pal().text, 0.35), DT_CENTER);
 
-    present(hwnd, wdc, dc, bits, &bg, cr, alpha);
+    if material {
+        material::composite(bits, &bg, alpha);
+        BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+    } else {
+        present(hwnd, wdc, dc, bits, &bg, cr, alpha);
+    }
     SelectObject(dc, of);
     SelectObject(dc, old);
     DeleteObject(bmp);
@@ -557,6 +565,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     match msg {
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
+        WM_DWMCOMPOSITIONCHANGED => {
+            material::forget(hwnd);
+            material::apply(hwnd);
+            InvalidateRect(hwnd, null(), 0);
+            return 0;
+        }
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);

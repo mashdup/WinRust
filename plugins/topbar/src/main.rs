@@ -31,6 +31,7 @@ mod slider; // the sliders' arithmetic, kept pure so it can be tested without Wi
 mod file_manager;
 mod mac; // the macOS style's dock
 mod liquid; // its Liquid Glass, drawn by rust-glass
+mod material; // optional DWM blur / acrylic behind the ordinary bar
 mod fade; // the glass going over from one look to the next, pure
 mod quick;
 mod tray;
@@ -732,6 +733,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if !popup.is_null() && IsWindowVisible(popup) != 0 { InvalidateRect(popup, null(), 0); }
         }
     }
+    if msg != 0 && msg == i18n::style::msg() {
+        i18n::style::reload();
+        relook(false);
+        second::sync();
+        return 0;
+    }
     if msg != 0 && msg == SH_MSG.get() {
         if wp == 5 && lp != 0 {
             min_rect(lp as *mut ShellHookInfo, hwnd); // HSHELL_GETMINRECT
@@ -768,6 +775,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_PAINT => paint(hwnd),
         WM_ERASEBKGND => return 1,
+        WM_DWMCOMPOSITIONCHANGED => {
+            material::forget(hwnd);
+            material::apply(hwnd);
+            InvalidateRect(hwnd, null(), 0);
+            second::sync();
+            return 0;
+        }
         WM_TIMER if wp == 41 => mac::width_step(hwnd),
         WM_TIMER if wp == 43 => {
             KillTimer(hwnd, 43);
@@ -1040,6 +1054,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if work_area_drifted() && may_fix_drift() { fix_work_area_drift(hwnd); }
         }
         WM_DESTROY => {
+            material::forget(hwnd);
             lang::stop();
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;
