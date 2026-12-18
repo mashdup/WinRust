@@ -477,7 +477,6 @@ pub(crate) fn bar_alpha() -> u8 {
 
 pub(super) unsafe fn paint(hwnd: HWND) {
     let _t = liquid::Span::new("bar-frame");
-    let material = material::apply(hwnd);
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hwnd, &mut ps);
     let mut cr: RECT = zeroed();
@@ -486,10 +485,8 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     BUSY.set(false);
     let alpha = bar_alpha();
     let dc = CreateCompatibleDC(wdc);
-    // DWM materials need readable pixels and straight alpha; ordinary transparency keeps UpdateLayeredWindow.
-    let pixels = material || alpha < 255;
     // glass: a DIB whose alpha the mask of solid shapes fills in before it is shown (mac.rs)
-    let (bmp, bits) = if style().glass() { mac::dib(wdc, cr.right, h) } else { back_buffer(wdc, cr.right, h, pixels) };
+    let (bmp, bits) = if style().glass() { mac::dib(wdc, cr.right, h) } else { back_buffer(wdc, cr.right, h, alpha < 255) };
     let old = SelectObject(dc, bmp);
     let _frame = style().glass().then(|| liquid::frame(dc, bits, cr.right, h));
     let bg = if style().glass() {
@@ -688,9 +685,6 @@ pub(super) unsafe fn paint(hwnd: HWND) {
 
     if style().glass() {
         liquid::present(hwnd, dc, bits, cr.right, h);
-    } else if material {
-        material::composite(bits, &bg, alpha);
-        BitBlt(wdc, 0, 0, cr.right, h, dc, 0, 0, SRCCOPY);
     } else {
         present(hwnd, wdc, dc, bits, &bg, cr, alpha);
     }

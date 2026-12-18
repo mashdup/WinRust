@@ -151,8 +151,6 @@ pub(crate) unsafe fn relook(moved: bool) {
         bar_anim(bar);
     }
     apply_opacity(bar);
-    material::apply(bar);
-    second::sync();
     InvalidateRect(bar, null(), 0);
 }
 
@@ -162,11 +160,7 @@ pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
     if !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null() {
         return;
     }
-    if material::enabled() {
-        material::apply(hwnd);
-    } else {
-        layer(hwnd, i18n::style::bar_opacity() < 100);
-    }
+    layer(hwnd, i18n::style::bar_opacity() < 100);
 }
 
 fn pct(v: impl std::fmt::Display) -> String {
@@ -336,15 +330,6 @@ unsafe fn rows(s: usize) -> Vec<Row> {
                 st::set_bar_opacity(v);
                 relook(false);
             }));
-            let materials = [
-                (0u8, t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关闭").to_string()),
-                (1u8, t!("Размытие", "Blur", ja: "ぼかし", pt: "Desfoque", zh: "模糊").to_string()),
-                (2u8, t!("Акрил", "Acrylic", ja: "アクリル", pt: "Acrílico", zh: "亚克力").to_string()),
-            ];
-            v.push(choice(t!("Фон панели", "Bar background", ja: "バーの背景", pt: "Fundo da barra", zh: "任务栏背景"), &materials, st::bar_blur(), |v| {
-                st::set_bar_blur(v);
-                relook(false);
-            }).hint(t!("Размытие рабочего стола под панелью", "Blur the desktop behind the bar", ja: "バーの後ろのデスクトップをぼかす", pt: "Desfocar a área de trabalho atrás da barra", zh: "模糊任务栏后的桌面")));
             v.push(toggle(t!("Прозрачный фон превью окон", "Transparent preview background", ja: "プレビューの背景を透過", pt: "Fundo transparente nas prévias", zh: "透明预览背景"), opt(Opt::PreviewGlass) != 0, || flip(Opt::PreviewGlass)));
             v
         }
