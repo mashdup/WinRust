@@ -16,8 +16,25 @@ pub(super) unsafe fn open_store() -> bool {
     true
 }
 
+// The touch keyboard's own switch: the COM object Windows' tray button uses (an undocumented but long-stable class). Starting
+// TabTip.exe again does nothing while it already runs, which is how it sits from boot on (#807).
+#[windows::core::interface("37c994e7-432b-4834-a2f7-dce1f13b834b")]
+unsafe trait ITipInvocation: windows::core::IUnknown {
+    fn toggle(&self, wnd: *mut std::ffi::c_void) -> windows::core::HRESULT;
+}
+
+unsafe fn toggle_touch_keyboard() -> bool {
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
+    let clsid = windows::core::GUID::from_u128(0x4ce576fa_83dc_4f88_951c_9d0782b4e376);
+    CoCreateInstance::<_, ITipInvocation>(&clsid, None, CLSCTX_LOCAL_SERVER)
+        .is_ok_and(|t| t.toggle(GetDesktopWindow()).is_ok())
+}
+
 /// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
 pub fn touch_keyboard() {
+    if unsafe { toggle_touch_keyboard() } {
+        return;
+    }
     let tip = std::env::var_os("CommonProgramFiles").map(|p| std::path::PathBuf::from(p).join(r"microsoft shared\ink\TabTip.exe"));
     let exe = tip.filter(|p| p.is_file()).unwrap_or_else(|| "osk.exe".into());
     let _ = std::process::Command::new(exe).spawn();
@@ -133,8 +150,6 @@ fn born_of(path: &str) -> u64 {
     let file = if let Some(id) = path.strip_prefix(r"shell:AppsFolder\") {
         let (Some((family, _)), Some(base)) = (id.split_once('!'), std::env::var_os("LOCALAPPDATA")) else { return 0 };
         PathBuf::from(base).join("Packages").join(family)
-    } else if path.to_lowercase().ends_with(".lnk") {
-        PathBuf::from(path)
     } else {
         return 0;
     };
@@ -294,70 +309,114 @@ pub(super) fn has_exe_suffix(path: &str) -> bool {
     path.as_bytes().last_chunk::<4>().is_some_and(|tail| tail.eq_ignore_ascii_case(b".exe"))
 }
 
+// Shell objects stay on the thread that created them, including on early returns.
+struct Apartment(bool);
+impl Apartment {
+    fn new() -> Self { Self(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() }) }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 { unsafe { windows::Win32::System::Com::CoUninitialize() }; }
+    }
+}
+
+fn read_links(entries: &[&[u16]], next: &std::sync::atomic::AtomicUsize) -> Vec<(Vec<u16>, (String, bool))> {
+    let _com = Apartment::new();
+    // Reuse only the apartment-local factory. Each file gets a fresh shell link.
+    use windows::Win32::System::Com::{CoGetClassObject, IClassFactory};
+    let factory = unsafe { CoGetClassObject::<IClassFactory>(&ShellLink, CLSCTX_INPROC_SERVER, None) }.ok();
+    let mut links = Vec::new();
+    // A single slow shell extension must not hold up the other shortcuts behind it.
+    while let Some(path) = entries.get(next.fetch_add(1, Relaxed)) {
+        let mut args = false;
+        let target = unsafe { read_link(path, Some(&mut args), factory.as_ref()) }.to_lowercase();
+        links.push((path.to_vec(), (target, args)));
+    }
+    links
+}
+
 /// Background: collects the Start menu shortcuts and precomputes search keys.
 pub fn load_apps() {
     if APPS_LOADING.swap(true, Acquire) {
         return;
     }
-    fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<AppEntry>) {
+    fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<AppEntry>, born: &mut std::collections::HashMap<String, u64>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
-            if p.is_dir() && depth < 4 {
-                walk(&p, depth + 1, out);
+            if depth < 4 && e.file_type().is_ok_and(|t| t.is_dir() || (t.is_symlink() && p.is_dir())) {
+                walk(&p, depth + 1, out, born);
             } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk") || x.eq_ignore_ascii_case("appref-ms")) {
                 // .appref-ms: a ClickOnce app's Start entry (it has no .lnk, and the Apps folder ids below skip it)
                 let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
                 let entry = AppEntry::new(name, wide(&p.to_string_lossy()), false);
                 if !entry.lower.contains("uninstall") {
+                    // On Windows the directory enumeration already returned these timestamps.
+                    if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk"))
+                        && let Some(time) = e.metadata().and_then(|m| m.created()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()) {
+                        born.insert(entry.path_str.clone(), time.as_secs());
+                    }
                     out.push(entry);
                 }
             }
         }
     }
+    let folder_worker = std::thread::Builder::new().spawn(catalog);
+    let mut born = std::collections::HashMap::new();
     let mut v = Vec::new();
     for (var, sub) in [("ProgramData", r"Microsoft\Windows\Start Menu\Programs"), ("APPDATA", r"Microsoft\Windows\Start Menu\Programs")] {
         if let Some(b) = std::env::var_os(var) {
-            walk(&PathBuf::from(b).join(sub), 0, &mut v);
+            walk(&PathBuf::from(b).join(sub), 0, &mut v, &mut born);
         }
     }
     let like = crate::opt(crate::Opt::StartAll) == 0;
     // like Windows' Start: a shortcut the Apps folder also lists (by its target) is one entry, under the Apps folder's name
     // ("Magnify.lnk" is "Magnifier"). Only a target that one shortcut alone has: several command prompts all point at cmd.exe
     let mut by_target = std::collections::HashMap::<String, Option<usize>>::new();
-    if like {
-        unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); } // shortcut targets are read through COM
-        for (i, a) in v.iter().enumerate() {
-            let t = unsafe { lnk_target(&a.path) };
-            if !t.is_empty() {
-                by_target.entry(t).and_modify(|e| *e = None).or_insert(Some(i));
-            }
-        }
-    }
     // what each app is called, for the dock: a shortcut's name by the exe it starts (one without arguments first, then
     // the shorter name), a store app's by its app id
-    let folder = apps_folder();
+    // The Windows-style list needs current targets for deduplication and filtering.
+    // The full list uses the previous cache for the dock as before.
+    let mut links = LNK_SEEN.lock().unwrap().take().filter(|_| !like).unwrap_or_default();
+    // Resolve the shortcuts concurrently with AppsFolder. Avoid creating a thread for every link.
+    let missing: Vec<_> = v.iter().map(|a| a.path.as_slice()).filter(|p| !links.contains_key(*p)).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let folder = std::thread::scope(|scope| {
+        let workers = std::thread::available_parallelism().map_or(1, usize::from).min(12).min(missing.len().div_ceil(8));
+        let mut jobs = Vec::new();
+        for _ in 1..workers {
+            match std::thread::Builder::new().spawn_scoped(scope, || read_links(&missing, &next)) {
+                Ok(job) => jobs.push(job),
+                Err(_) => break,
+            }
+        }
+        if !missing.is_empty() { links.extend(read_links(&missing, &next)); }
+        let folder = folder_worker.map_or_else(|_| catalog(), |job| job.join().unwrap());
+        for job in jobs { links.extend(job.join().unwrap()); }
+        folder
+    });
     {
-        let mut guard = LNK_SEEN.lock().unwrap();
-        let seen = guard.get_or_insert_with(Default::default);
         let mut exes = std::collections::HashMap::<String, (bool, String)>::new();
-        for AppEntry { name, path, .. } in &v {
-            let (target, args) = seen.entry(path.clone()).or_insert_with(|| unsafe { (lnk_target(path), !lnk_args(path).is_empty()) }).clone();
+        for (i, AppEntry { name, path, .. }) in v.iter().enumerate() {
+            let (target, args) = &links[path];
+            if like && !target.is_empty() {
+                by_target.entry(target.clone()).and_modify(|e| *e = None).or_insert(Some(i));
+            }
             if !target.ends_with(".exe") {
                 continue;
             }
-            let better = exes.get(&target).is_none_or(|old| (args, name.len()) < (old.0, old.1.len()));
+            let better = exes.get(target).is_none_or(|old| (*args, name.len()) < (old.0, old.1.len()));
             if better {
-                exes.insert(target, (args, name.clone()));
+                exes.insert(target.clone(), (*args, name.clone()));
             }
         }
-        let ids = folder.iter().map(|(name, id)| (id.to_lowercase(), name.clone())).collect();
+        let ids = folder.iter().map(|(name, id, _, _)| (id.to_lowercase(), name.clone())).collect();
         *APP_NAMES.lock().unwrap() = Some((exes.into_iter().map(|(k, v)| (k, v.1)).collect(), ids));
     }
     // Store apps (Settings, Calculator, Terminal, Photos...) have no .lnk: the shell's Apps folder lists them
     let have: HashSet<String> = v.iter().map(|a| a.lower.clone()).collect();
-    for (name, id) in folder {
+    for (name, id, target, time) in folder {
         let ok = id.contains('!') || has_exe_suffix(&id) || id.starts_with("Microsoft.Windows."); // apps, not docs / web links
-        if let Some(i) = apps_folder_target(&id).and_then(|t| by_target.get(&t).copied().flatten()) {
+        if let Some(i) = target.and_then(|t| by_target.get(&t).copied().flatten()) {
             if v[i].name != name {
                 let path = v[i].path.clone();
                 v[i] = AppEntry::new(name, path, false);
@@ -367,6 +426,7 @@ pub fn load_apps() {
         if ok {
             let entry = AppEntry::new(name, wide(&format!(r"shell:AppsFolder\{id}")), false);
             if !have.contains(&entry.lower) && !entry.lower.contains("uninstall") {
+                if time > 0 { born.insert(entry.path_str.clone(), time); }
                 v.push(entry);
             }
         }
@@ -394,7 +454,7 @@ pub fn load_apps() {
             let target = if let Some(id) = a.path_str.strip_prefix(r"shell:AppsFolder\") {
                 id.to_lowercase()
             } else if shortcut {
-                unsafe { lnk_target(&a.path) }
+                links.get(&a.path).map(|v| v.0.clone()).unwrap_or_default()
             } else {
                 a.path_str.to_lowercase()
             };
@@ -405,6 +465,7 @@ pub fn load_apps() {
             }
         });
     }
+    *LNK_SEEN.lock().unwrap() = Some(links);
     v.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
     v.dedup_by(|a, b| a.lower == b.lower);
     // a row for every Start menu folder with several apps in it (#273): "group:<folder>" opens and closes it
@@ -416,7 +477,6 @@ pub fn load_apps() {
     // screenful left the rows below it iconless until the worker caught up (a screenshot taken right after
     // scrolling caught blank rows).
     let px = icon_px().max(16);
-    let born = v.iter().filter(|a| !a.is_group).map(|a| (a.path_str.clone(), born_of(&a.path_str))).filter(|b| b.1 > 0).collect();
     *BORN.lock().unwrap() = Some(born);
     // Only what was not there before: queueing the whole list again made the first Start after a minute reload every icon
     // and repaint itself whole for each of them, in the middle of its own animation.
@@ -504,19 +564,24 @@ pub(super) fn shown_like_windows(folder: Option<&str>, name: &str, target: &str,
 
 /// The file an Apps folder item of a desktop app opens, in lower case: its id is that path, often below a known folder
 /// ("{6D809377-6AF0-444B-8957-A3773F02200E}\VideoLAN\VLC\vlc.exe" is in Program Files). None for packaged apps and AUMIDs.
+#[cfg(test)]
 pub(super) fn apps_folder_target(id: &str) -> Option<String> {
+    folder_target(id, &mut Default::default())
+}
+
+fn folder_target(id: &str, roots: &mut std::collections::HashMap<String, String>) -> Option<String> {
     if id.get(1..3) == Some(r":\") {
         return Some(id.to_lowercase());
     }
     let (guid, rest) = id.strip_prefix('{')?.split_once(r"}\")?;
-    let base = unsafe {
+    let base = if let Some(base) = roots.get(guid) { base } else { unsafe {
         use windows::Win32::{System::Com::{CLSIDFromString, CoTaskMemFree}, UI::Shell::{KF_FLAG_DEFAULT, SHGetKnownFolderPath}};
         let g = CLSIDFromString(windows::core::PCWSTR(wide(&format!("{{{guid}}}")).as_ptr())).ok()?;
         let p = SHGetKnownFolderPath(&g, KF_FLAG_DEFAULT, None).ok()?;
         let s = p.to_string().ok();
         CoTaskMemFree(Some(p.0 as *const _));
-        s?
-    };
+        roots.entry(guid.to_string()).or_insert(s?)
+    }};
     Some(format!(r"{base}\{rest}").to_lowercase())
 }
 
@@ -539,6 +604,17 @@ pub(super) fn grouped(keys: &[(Option<&str>, Option<&str>)], first: Vec<usize>, 
     v
 }
 
+// Resolve package dates and shortcut aliases while the Start Menu folders are still being read.
+fn catalog() -> Vec<(String, String, Option<String>, u64)> {
+    let _com = Apartment::new();
+    let mut roots = Default::default();
+    apps_folder().into_iter().map(|(name, id)| {
+        let target = folder_target(&id, &mut roots);
+        let time = if id.contains('!') { born_of(&format!(r"shell:AppsFolder\{id}")) } else { 0 };
+        (name, id, target, time)
+    }).collect()
+}
+
 /// (display name, app id) of everything in the shell's Apps folder (what the Windows Start menu lists).
 pub fn apps_folder() -> Vec<(String, String)> {
     use windows::Win32::{
@@ -547,7 +623,7 @@ pub fn apps_folder() -> Vec<(String, String)> {
     };
     let mut out = vec![];
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // this runs on its own thread
+        let _com = Apartment::new();
         let Ok(folder) = SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None) else { return out };
         let Ok(en) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else { return out };
         loop {

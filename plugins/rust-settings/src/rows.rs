@@ -155,7 +155,7 @@ pub(super) fn power_rows() -> Vec<Row> {
             head(t!("Хранилище", "Storage", ja: "ストレージ", pt: "Armazenamento", zh: "存储", es: "Almacenamiento", de: "Speicher", fr: "Stockage", tr: "Depolama", tw: "儲存空間")),
             toggle_row(t!("Контроль памяти (автоочистка)", "Storage Sense (auto cleanup)", ja: "ストレージ センサー (自動クリーンアップ)", pt: "Sensor de Armazenamento (limpeza automática)", zh: "存储感知（自动清理）", es: "Sensor de almacenamiento (limpieza automática)", de: "Speicheroptimierung (automatische Bereinigung)", fr: "Storage Sense (nettoyage automatique)", tr: "Akıllı Depolama (otomatik temizlik)", tw: "儲存空間感知器（自動清理）"), STORAGE_SENSE, "01", 1, 0),
         ],
-        power::drives().into_iter().map(|(l, free, total)| Row::Info(tf!("Диск {}:", "Drive {}:", ja: "ドライブ {}:", pt: "Unidade {}:", zh: "驱动器 {}:", es: "Unidad {}:", de: "Laufwerk {}:", fr: "Lecteur {} :", tr: "Sürücü {}:", tw: "磁碟機 {}:", l), tf!("{} свободно из {}", "{} free of {}", ja: "{} 空き / {}", pt: "{} livres de {}", zh: "{} 可用，共 {}", es: "{} libres de {}", de: "{} frei von {}", fr: "{} libres sur {}", tr: "{} boş / {} toplam", tw: "可用 {}，共 {}", power::size(free), power::size(total)))).collect(),
+        power::drives().into_iter().map(|(l, free, total)| Row::Info(drive_name(l), tf!("{} свободно из {}", "{} free of {}", ja: "{} 空き / {}", pt: "{} livres de {}", zh: "{} 可用，共 {}", es: "{} libres de {}", de: "{} frei von {}", fr: "{} libres sur {}", tr: "{} boş / {} toplam", tw: "可用 {}，共 {}", power::size(free), power::size(total)))).collect(),
         vec![
             head(t!("Очистка диска", "Disk cleanup", ja: "ディスク クリーンアップ", pt: "Limpeza de disco", zh: "磁盘清理", es: "Limpieza de disco", de: "Datenträgerbereinigung", fr: "Nettoyage de disque", tr: "Disk temizleme", tw: "磁碟清理")),
             Row::Item(t!("Временные файлы (старше суток)", "Temporary files (older than a day)", ja: "一時ファイル (1 日以上前)", pt: "Arquivos temporários (com mais de um dia)", zh: "临时文件（超过一天）", es: "Archivos temporales (de más de un día)", de: "Temporäre Dateien (älter als ein Tag)", fr: "Fichiers temporaires (de plus d’un jour)", tr: "Geçici dosyalar (bir günden eski)", tw: "暫存檔案（超過一天）").into(), ext::temp_text(), Cmd::CleanTemp),
@@ -202,17 +202,26 @@ pub(super) fn app_info(a: &ext::App) -> String {
     [a.version.clone(), size, date].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ")
 }
 
-pub(super) fn apps_rows(list: &[ext::App]) -> Vec<Row> {
-    let mut rows = vec![Row::Header(tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", es: "Programas instalados: {}", de: "Installierte Programme: {}", fr: "Programmes installés : {}", tr: "Kurulu programlar: {}", tw: "已安裝程式：{}", list.len()))];
-    let by_date = BY_DATE.load(std::sync::atomic::Ordering::Relaxed);
+pub(super) fn filter_apps(a: &mut App, text: &str) {
+    a.app_query = text.trim().to_lowercase();
+    // A different app can now occupy the same row. Require a fresh confirmation.
+    (a.scroll, a.hover, a.armed) = (0, None, None);
+}
+
+pub(super) fn apps_rows(apps: &[ext::App], query: &str, by_date: bool) -> Vec<Row> {
+    let mut list: Vec<_> = apps.iter().filter(|a| query.is_empty() || a.search_name.contains(query)).collect();
+    let count = if query.is_empty() { apps.len().to_string() } else { format!("{} / {}", list.len(), apps.len()) };
+    let mut rows = vec![Row::Header(tf!("Установленные программы: {}", "Installed programs: {}", ja: "インストール済みのプログラム: {}", pt: "Programas instalados: {}", zh: "已安装程序：{}", es: "Programas instalados: {}", de: "Installierte Programme: {}", fr: "Programmes installés : {}", tr: "Kurulu programlar: {}", tw: "已安裝程式：{}", count))];
     let order = if by_date { t!("по дате установки", "install date", ja: "インストール日", pt: "data de instalação", zh: "安装日期", es: "fecha de instalación", de: "nach Installationsdatum", fr: "date d’installation", tr: "kurulum tarihi", tw: "安裝日期") } else { t!("по имени", "name", ja: "名前", pt: "nome", zh: "名称", es: "nombre", de: "nach Name", fr: "nom", tr: "ad", tw: "名稱") };
     rows.push(Row::Item(t!("Приложения по умолчанию", "Default apps", ja: "既定のアプリ", pt: "Aplicativos padrão", zh: "默认应用", es: "Aplicaciones predeterminadas", de: "Standard-Apps", fr: "Applications par défaut", tr: "Varsayılan uygulamalar", tw: "預設應用程式").into(), t!("открыть параметры Windows", "open Windows Settings", ja: "Windows の設定を開く", pt: "abrir as Configurações do Windows", zh: "打开 Windows 设置", es: "abrir Configuración de Windows", de: "Windows-Einstellungen öffnen", fr: "ouvrir les paramètres Windows", tr: "Windows Ayarları'nı aç", tw: "開啟 Windows 設定").into(), Cmd::DefaultApps));
     rows.push(Row::Item(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式", es: "Ordenar por", de: "Sortieren nach", fr: "Trier par", tr: "Sırala", tw: "排序方式").into(), order.into(), Cmd::AppsSort));
-    let mut list: Vec<&ext::App> = list.iter().collect();
+    if list.is_empty() && !query.is_empty() {
+        rows.push(Row::Info(t!("Ничего не найдено", "No matching apps", ja: "該当するアプリはありません", pt: "Nenhum aplicativo encontrado", zh: "没有匹配的应用", es: "No se encontraron aplicaciones", de: "Keine passenden Apps", fr: "Aucune application trouvée", tr: "Eşleşen uygulama yok", tw: "沒有符合的應用程式", ko: "일치하는 앱 없음").into(), String::new()));
+    }
     if by_date {
         list.sort_by(|a, b| b.date.cmp(&a.date)); // newest first, undated last
     }
-    rows.extend(list.into_iter().take(400).map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.uninstall.clone(), a.icon.clone()))));
+    rows.extend(list.into_iter().map(|a| Row::Item(a.name.clone(), app_info(a), Cmd::Uninstall(a.uninstall.clone(), a.icon.clone()))));
     rows
 }
 
@@ -278,12 +287,89 @@ pub(super) fn dynamic(page: usize, apps: &mut Option<Vec<ext::App>>) -> Option<V
         2 => Some(power_rows()),
         NET_PAGE => Some(network_rows()),
         BT_PAGE => Some(bt_rows()),
-        APPS_PAGE => Some(apps_rows(apps.get_or_insert_with(ext::programs))),
+        APPS_PAGE => {
+            let list = apps.get_or_insert_with(ext::programs);
+            Some(APP.with_borrow(|a| apps_rows(list, &a.app_query, BY_DATE.load(std::sync::atomic::Ordering::Relaxed))))
+        }
         WU_PAGE => Some(wu_rows()),
         MENU_PAGE => Some(menu_rows()),
         SECURITY_PAGE => Some(security::rows()),
         _ => None,
     }
+}
+
+/// The processor model from the registry ("" when Windows does not say).
+pub(super) fn cpu_name() -> String {
+    sys::string(HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString").map(|s| s.trim().to_string()).unwrap_or_default()
+}
+
+/// RelationProcessorCore records among the relationships of a GetLogicalProcessorInformationEx buffer.
+pub(super) fn core_records(rels: &[i32]) -> u32 {
+    rels.iter().filter(|&&r| r == RelationProcessorCore).count() as u32
+}
+
+/// Physical cores, counted from the RelationProcessorCore records (0 when the call fails).
+pub(super) fn cpu_cores() -> u32 {
+    let mut len = 0u32;
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len) };
+    if len == 0 {
+        return 0;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buf.as_mut_ptr().cast(), &mut len) } == 0 {
+        return 0;
+    }
+    // records are as long as their Size says, shorter than the struct (a core's is 48 bytes, the struct 80): read only the
+    // Relationship and Size at the head of each, or the last core is lost
+    let (mut rels, mut off) = (vec![], 0usize);
+    let field = |o: usize| u32::from_le_bytes(buf[o..o + 4].try_into().unwrap());
+    while off + 8 <= len as usize {
+        let size = field(off + 4) as usize;
+        if size < 8 || off + size > len as usize {
+            break;
+        }
+        rels.push(field(off) as i32);
+        off += size;
+    }
+    core_records(&rels)
+}
+
+/// Logical processors on the machine, across all processor groups (0 when the call fails).
+pub(super) fn logical_processors() -> u32 {
+    use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }
+}
+
+/// "Intel Core i7 (ядер: 8, логических процессоров: 16)"; a count the system did not give is left out.
+pub(super) fn cpu_text(name: &str, cores: u32, logical: u32) -> String {
+    let name = if name.trim().is_empty() { "?" } else { name };
+    match (cores, logical) {
+        (0, 0) => name.to_string(),
+        (c, 0) => tf!("{} (ядер: {})", "{} (cores: {})", ja: "{} (コア: {})", pt: "{} (núcleos: {})", zh: "{}（核心：{}）", es: "{} (núcleos: {})", de: "{} (Kerne: {})", fr: "{} (cœurs : {})", tr: "{} (çekirdek: {})", tw: "{}（核心：{}）", name, c),
+        (0, l) => tf!("{} (логических процессоров: {})", "{} (logical processors: {})", ja: "{} (論理プロセッサ: {})", pt: "{} (processadores lógicos: {})", zh: "{}（逻辑处理器：{}）", es: "{} (procesadores lógicos: {})", de: "{} (logische Prozessoren: {})", fr: "{} (processeurs logiques : {})", tr: "{} (mantıksal işlemci: {})", tw: "{}（邏輯處理器：{}）", name, l),
+        (c, l) => tf!("{} (ядер: {}, логических процессоров: {})", "{} (cores: {}, logical processors: {})", ja: "{} (コア: {}、論理プロセッサ: {})", pt: "{} (núcleos: {}, processadores lógicos: {})", zh: "{}（核心：{}，逻辑处理器：{}）", es: "{} (núcleos: {}, procesadores lógicos: {})", de: "{} (Kerne: {}, logische Prozessoren: {})", fr: "{} (cœurs : {}, processeurs logiques : {})", tr: "{} (çekirdek: {}, mantıksal işlemci: {})", tw: "{}（核心：{}，邏輯處理器：{}）", name, c, l),
+    }
+}
+
+/// "Диск C:", the name of a drive's row (System and About).
+fn drive_name(l: char) -> String {
+    tf!("Диск {}:", "Drive {}:", ja: "ドライブ {}:", pt: "Unidade {}:", zh: "驱动器 {}:", es: "Unidad {}:", de: "Laufwerk {}:", fr: "Lecteur {} :", tr: "Sürücü {}:", tw: "磁碟機 {}:", l)
+}
+
+/// "300.0 GB из 500.0 GB занято" for one fixed drive.
+pub(super) fn drive_used(free: u64, total: u64) -> String {
+    tf!("{} из {} занято", "{} of {} used", ja: "{} 中 {} を使用", pt: "{} de {} usado", zh: "已用 {} / 共 {}", es: "{} de {} en uso", de: "{} von {} belegt", fr: "{} sur {} utilisés", tr: "{} dolu / {} toplam", tw: "已用 {} / 共 {}", power::size(total.saturating_sub(free)), power::size(total))
+}
+
+/// The Storage section of About: one row per fixed drive with how much of it is used.
+pub(super) fn about_storage_rows() -> Vec<Row> {
+    let drives = power::drives();
+    if drives.is_empty() {
+        return vec![];
+    }
+    let mut rows = vec![Row::Header(t!("Хранилище", "Storage", ja: "ストレージ", pt: "Armazenamento", zh: "存储", es: "Almacenamiento", de: "Speicher", fr: "Stockage", tr: "Depolama", tw: "儲存空間").into())];
+    rows.extend(drives.into_iter().map(|(l, free, total)| Row::Info(drive_name(l), drive_used(free, total))));
+    rows
 }
 
 pub(super) fn pages() -> Vec<Page> {
@@ -292,6 +378,7 @@ pub(super) fn pages() -> Vec<Page> {
     let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     let ram = if unsafe { GlobalMemoryStatusEx(&mut mem) } != 0 { gb(mem.ullTotalPhys) } else { "?".into() };
+    let cpu = cpu_text(&cpu_name(), cpu_cores(), logical_processors());
     let head = |s: &str| Row::Header(s.into());
     vec![
         Page { title: t!("Экран", "Display", ja: "ディスプレイ", pt: "Tela", zh: "显示器", es: "Pantalla", de: "Bildschirm", fr: "Écran", tr: "Ekran", tw: "顯示器", ko: "디스플레이").into(), rows: display_rows() },
@@ -318,18 +405,25 @@ pub(super) fn pages() -> Vec<Page> {
         Page { title: t!("Безопасность", "Security", ja: "セキュリティ", pt: "Segurança", zh: "安全", es: "Seguridad", de: "Sicherheit", fr: "Sécurité", tr: "Güvenlik", tw: "安全性", ko: "보안").into(), rows: security::rows() },
         Page {
             title: t!("О системе", "About", ja: "バージョン情報", pt: "Sobre", zh: "关于", es: "Acerca de", de: "Info", fr: "À propos", tr: "Hakkında", tw: "關於", ko: "정보").into(),
-            rows: vec![
-                head(t!("Устройство", "Device", ja: "デバイス", pt: "Dispositivo", zh: "设备", es: "Dispositivo", de: "Gerät", fr: "Appareil", tr: "Aygıt", tw: "裝置")),
-                Row::Info(t!("Имя компьютера", "Computer name", ja: "コンピューター名", pt: "Nome do computador", zh: "计算机名", es: "Nombre del equipo", de: "Computername", fr: "Nom de l’ordinateur", tr: "Bilgisayar adı", tw: "電腦名稱").into(), std::env::var("COMPUTERNAME").unwrap_or_default()),
-                Row::Info(t!("Оперативная память", "Memory", ja: "メモリ", pt: "Memória", zh: "内存", es: "Memoria", de: "Arbeitsspeicher", fr: "Mémoire", tr: "Bellek", tw: "記憶體").into(), ram),
-                head("Windows"),
-                Row::Info(t!("Выпуск", "Edition", ja: "エディション", pt: "Edição", zh: "发行版", es: "Edición", fr: "Édition", tr: "Sürüm", tw: "發行版本").into(), os_name(&reg("ProductName"), build)),
-                Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), reg("DisplayVersion")),
-                Row::Info(t!("Сборка", "Build", ja: "ビルド", pt: "Compilação", zh: "内部版本", es: "Compilación", fr: "Numéro de build", tr: "Derleme", tw: "組建").into(), reg("CurrentBuild")),
-                head("WinRust"),
-                Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), winrust_version()),
-                Row::Switch(t!("Автообновление", "Auto-update", ja: "自動更新", pt: "Atualização automática", zh: "自动更新").into(), winrust_autoupdate_on, Op::WinRustAutoUpdate),
-            ],
+            rows: {
+                let mut rows = vec![
+                    head(t!("Устройство", "Device", ja: "デバイス", pt: "Dispositivo", zh: "设备", es: "Dispositivo", de: "Gerät", fr: "Appareil", tr: "Aygıt", tw: "裝置")),
+                    Row::Info(t!("Имя компьютера", "Computer name", ja: "コンピューター名", pt: "Nome do computador", zh: "计算机名", es: "Nombre del equipo", de: "Computername", fr: "Nom de l’ordinateur", tr: "Bilgisayar adı", tw: "電腦名稱").into(), std::env::var("COMPUTERNAME").unwrap_or_default()),
+                    Row::Info(t!("Процессор", "Processor", ja: "プロセッサ", pt: "Processador", zh: "处理器", es: "Procesador", de: "Prozessor", fr: "Processeur", tr: "İşlemci", tw: "處理器").into(), cpu),
+                    Row::Info(t!("Оперативная память", "Memory", ja: "メモリ", pt: "Memória", zh: "内存", es: "Memoria", de: "Arbeitsspeicher", fr: "Mémoire", tr: "Bellek", tw: "記憶體").into(), ram),
+                ];
+                rows.extend(about_storage_rows());
+                rows.extend([
+                    head("Windows"),
+                    Row::Info(t!("Выпуск", "Edition", ja: "エディション", pt: "Edição", zh: "发行版", es: "Edición", fr: "Édition", tr: "Sürüm", tw: "發行版本").into(), os_name(&reg("ProductName"), build)),
+                    Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), reg("DisplayVersion")),
+                    Row::Info(t!("Сборка", "Build", ja: "ビルド", pt: "Compilação", zh: "内部版本", es: "Compilación", fr: "Numéro de build", tr: "Derleme", tw: "組建").into(), reg("CurrentBuild")),
+                    head("WinRust"),
+                    Row::Info(t!("Версия", "Version", ja: "バージョン", pt: "Versão", zh: "版本", es: "Versión", tr: "Versiyon", tw: "版本").into(), winrust_version()),
+                    Row::Switch(t!("Автообновление", "Auto-update", ja: "自動更新", pt: "Atualização automática", zh: "自动更新").into(), winrust_autoupdate_on, Op::WinRustAutoUpdate),
+                ]);
+                rows
+            },
         },
     ]
 }
@@ -391,4 +485,30 @@ pub(super) fn set_winrust_autoupdate(on: bool) {
         }
         ping();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_text_shows_the_counts_that_are_known() {
+        assert_eq!(cpu_text("Intel Core i7", 8, 16), "Intel Core i7 (ядер: 8, логических процессоров: 16)");
+        assert_eq!(cpu_text("Intel Core i7", 8, 0), "Intel Core i7 (ядер: 8)");
+        assert_eq!(cpu_text("Intel Core i7", 0, 16), "Intel Core i7 (логических процессоров: 16)");
+        assert_eq!(cpu_text("Intel Core i7", 0, 0), "Intel Core i7");
+        assert_eq!(cpu_text("", 0, 0), "?");
+    }
+
+    #[test]
+    fn core_records_count_only_processor_cores() {
+        assert_eq!(core_records(&[RelationProcessorCore, RelationProcessorCore, 2, RelationProcessorCore]), 3);
+        assert_eq!(core_records(&[]), 0);
+    }
+
+    #[test]
+    fn drive_used_reports_the_used_share() {
+        assert_eq!(drive_used(200 << 30, 500 << 30), "300.0 GB из 500.0 GB занято");
+        assert_eq!(drive_used(600 << 30, 500 << 30), "0.0 GB из 500.0 GB занято");
+    }
 }

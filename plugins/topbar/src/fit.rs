@@ -48,3 +48,19 @@ pub(crate) const fn fitted_width(screen_w: i32, content_w: i32, min_w: i32) -> i
     let min_w = if min_w > 0 { min_w } else { 0 };
     if content_w > min_w { content_w } else { min_w }
 }
+
+/// Width of each app cell in the Oxid dock: natural `cell` while `apps_n * cell <= room`, otherwise shrunk to fit `room`
+/// without letting apps cross into the right-hand controls.
+pub(crate) const fn dock_cell(apps_n: i32, room: i32, cell: i32, min_cell: i32) -> i32 {
+    let cell = if cell > 0 { cell } else { 1 };
+    let min_cell = if min_cell > 0 { min_cell } else { 1 };
+    let floor = if min_cell < cell { min_cell } else { cell };
+    if apps_n <= 0 || apps_n * cell <= room {
+        cell
+    } else if room <= 0 {
+        floor
+    } else {
+        let fit = room / apps_n;
+        if fit < floor { floor } else if fit > cell { cell } else { fit }
+    }
+}

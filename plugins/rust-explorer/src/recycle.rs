@@ -72,23 +72,65 @@ fn drives() -> Vec<String> {
     (0..26u8).filter(|i| mask & (1 << i) != 0).map(|i| format!("{}:\\", (b'A' + i) as char)).filter(|d| matches!(unsafe { GetDriveTypeW(w(d).as_ptr()) }, 2 | 3)).collect()
 }
 
+fn item_from_info(info: &Path, data: &Path, only: Option<&[PathBuf]>) -> Option<Item> {
+    let m = fs::symlink_metadata(data).ok()?; // a $I left without its file
+    let (size, deleted, orig) = fs::read(info).ok().as_deref().and_then(parse_info)?;
+    if let Some(only) = only {
+        if !only.iter().any(|p| crate::pins::same_path(p, Path::new(&orig))) { return None; }
+    }
+    Some(Item { info: info.to_path_buf(), data: data.to_path_buf(), orig: orig.into(), size, deleted, dir: m.is_dir(), icon: -1 })
+}
+
+/// Rebuilds a bin item from its `$R...` data path (and the adjacent `$I...` metadata file).
+pub fn item_for_data(data: &Path) -> Option<Item> {
+    let name = data.file_name()?.to_str()?;
+    let rest = name.strip_prefix("$R")?;
+    let info = data.with_file_name(format!("$I{rest}"));
+    item_from_info(&info, data, None)
+}
+
 /// Everything in the user's bin.
 pub fn list() -> Vec<Item> {
     let Some(sid) = user_sid() else { return vec![] };
     let mut v = vec![];
     for root in drives() {
-        let dir = PathBuf::from(format!(r"{root}$Recycle.Bin\{sid}"));
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Some(rest) = name.strip_prefix("$I") else { continue };
-            let data = dir.join(format!("$R{rest}"));
-            let Ok(m) = fs::symlink_metadata(&data) else { continue }; // a $I left without its file
-            let Some((size, deleted, orig)) = fs::read(e.path()).ok().as_deref().and_then(parse_info) else { continue };
-            v.push(Item { info: e.path(), data, orig: orig.into(), size, deleted, dir: m.is_dir(), icon: -1 });
-        }
+        v.extend(list_root(&root, &sid, None));
     }
     v
+}
+
+fn drive_root(p: &Path) -> Option<String> {
+    use std::path::{Component, Prefix};
+    match p.components().next()? {
+        Component::Prefix(pre) => match pre.kind() {
+            Prefix::Disk(b) | Prefix::VerbatimDisk(b) => Some(format!("{}:\\", b as char)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn list_root(root: &str, sid: &str, only: Option<&[PathBuf]>) -> Vec<Item> {
+    let dir = PathBuf::from(format!(r"{root}$Recycle.Bin\{sid}"));
+    let Ok(rd) = fs::read_dir(&dir) else { return vec![] };
+    let mut v = vec![];
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("$I") else { continue };
+        let data = dir.join(format!("$R{rest}"));
+        if let Some(it) = item_from_info(&e.path(), &data, only) { v.push(it); }
+    }
+    v
+}
+
+/// Bin items whose original paths are in `paths`, scanning only the volumes those paths live on.
+pub fn list_for(paths: &[PathBuf]) -> Vec<Item> {
+    let Some(sid) = user_sid() else { return vec![] };
+    let mut roots: Vec<String> = vec![];
+    for root in paths.iter().filter_map(|p| drive_root(p)) {
+        if !roots.iter().any(|r| crate::pins::same_path(Path::new(r), Path::new(&root))) { roots.push(root); }
+    }
+    roots.iter().flat_map(|root| list_root(root, &sid, Some(paths))).collect()
 }
 
 /// Where a restored item goes: its old place, or "name (2).ext", "name (3).ext"... when something is there now.
@@ -99,13 +141,32 @@ pub fn free_name(p: &Path, taken: impl Fn(&Path) -> bool) -> PathBuf {
     (2..).map(|n| p.with_file_name(format!("{stem} ({n}){ext}"))).find(|c| !taken(c)).unwrap()
 }
 
+/// Move without MOVEFILE_REPLACE_EXISTING: a name that appears between free_name and the move must not be overwritten.
+fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
+    let ok = unsafe { MoveFileExW(wide(from).as_ptr(), wide(to).as_ptr(), 0) };
+    if ok != 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 /// Puts an item back where it was deleted from (the $R file is on the same drive: a rename).
 pub fn restore(it: &Item) -> io::Result<PathBuf> {
-    let to = free_name(&it.orig, |p| fs::symlink_metadata(p).is_ok());
-    if let Some(d) = to.parent() { fs::create_dir_all(d)?; }
-    fs::rename(&it.data, &to)?;
-    let _ = fs::remove_file(&it.info);
-    Ok(to)
+    let mut to = free_name(&it.orig, |p| fs::symlink_metadata(p).is_ok());
+    for _ in 0..100 {
+        if let Some(d) = to.parent() { fs::create_dir_all(d)?; }
+        match move_no_replace(&it.data, &to) {
+            Ok(()) => {
+                let _ = fs::remove_file(&it.info);
+                return Ok(to);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                to = free_name(&it.orig, |p| fs::symlink_metadata(p).is_ok());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free restore name"))
 }
 
 /// A `$R...` file dragged out of the bin: its `$I` neighbour and the name it had.
@@ -120,9 +181,21 @@ pub fn bin_item(data: &Path) -> Option<(PathBuf, std::ffi::OsString)> {
 // shortcut: a rename, so the same drive only; copy then delete if people need other drives
 pub fn restore_into(data: &Path, dir: &Path) -> io::Result<()> {
     let Some((info, name)) = bin_item(data) else { return Err(io::ErrorKind::InvalidInput.into()) };
-    fs::rename(data, free_name(&dir.join(name), |p| fs::symlink_metadata(p).is_ok()))?;
-    let _ = fs::remove_file(info);
-    Ok(())
+    let orig = dir.join(name);
+    let mut to = free_name(&orig, |p| fs::symlink_metadata(p).is_ok());
+    for _ in 0..100 {
+        match move_no_replace(data, &to) {
+            Ok(()) => {
+                let _ = fs::remove_file(info);
+                return Ok(());
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                to = free_name(&orig, |p| fs::symlink_metadata(p).is_ok());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free restore name"))
 }
 
 /// Deletes an item for good.

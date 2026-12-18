@@ -37,6 +37,7 @@ pub(super) fn new_entry(dir: &PathBuf, base: &str, folder: bool) -> Option<Strin
     let path = (1..).map(|n| dir.join(if n == 1 { base.to_string() } else { format!("{stem} ({n}){ext}") })).find(|p| !p.exists());
     let p = path?;
     if folder { fs::create_dir(&p) } else { fs::File::create(&p).map(drop) }.ok()?;
+    record_created(&p);
     p.file_name().map(|n| n.to_string_lossy().into_owned())
 }
 
@@ -54,13 +55,22 @@ pub(super) fn rename_new(name: Option<String>) {
 pub(super) fn paste(h: HWND, dir: &PathBuf) {
     if zipx::split_zip(dir).is_some() { return; } // an archive is read-only here
     // shortcut: "cut" on a phone pastes as a copy, the originals stay
-    let Some((paths, cut)) = sh::clip_get() else { let _ = sh::paste_items(h, dir); return };
-    // a name already in `dir` goes to the shell, which asks what to do with it; our copier would only rename (#433)
+    let Some((paths, cut)) = sh::clip_get() else {
+        match sh::paste_items(h, dir) {
+            sh::Outcome::Done => record_unsupported(), // shell items / virtual files: no paths to undo
+            sh::Outcome::Cancelled => {}
+            sh::Outcome::Failed(e) => warn(h, &e),
+        }
+        return;
+    };
+    // a name taken by another file in `dir` goes to the shell, which asks what to do with it; our copier would only rename (#433).
+    // A copy into the folder the file is already in is not a clash: our copier makes "name (2)" instead of the shell's
+    // "source and destination names are the same" box.
     let fast = jobs::can_fast_copy(&paths, dir) && !(cut && paths.iter().all(|p| jobs::same_volume(p, dir))) && !jobs::clashes(&paths, dir) && jobs::writable(dir);
     if fast && !jobs::busy() {
         jobs::copy(h as isize, paths, dir.clone(), cut);
     } else {
-        let _ = sh::fileop(h, if cut { sh::Op::Move } else { sh::Op::Copy }, &paths, dir);
+        shell_paste(h, cut, &paths, dir);
     }
     if cut { sh::clip_clear(); }
 }

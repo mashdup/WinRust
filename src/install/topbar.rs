@@ -29,8 +29,12 @@ pub(crate) fn ps_strip() -> String {
 pub(crate) const PS_BLOCK: &str = include_str!("profile.ps1");
 pub(crate) const SHELLS: [&str; 2] = ["powershell", "pwsh"];
 
+// Where scripts are not allowed (the Windows default is Restricted) a profile only prints an error in every new window, so
+// there the block is not written and an earlier one is taken out. Process scope is ours, not the user's: skipped.
 pub(crate) fn profile_install() -> Result<(), String> {
-    shells_run(&format!("{}$b=@'\n{PS_BLOCK}'@; New-Item -Force -ItemType Directory (Split-Path $p) | Out-Null; Set-Content $p ($t.TrimEnd() + [Environment]::NewLine + $b) -Encoding utf8", ps_strip()))
+    let add = "New-Item -Force -ItemType Directory (Split-Path $p) | Out-Null; Set-Content $p ($t.TrimEnd() + [Environment]::NewLine + $b) -Encoding utf8";
+    let remove = "if($t.Trim()){Set-Content $p $t -Encoding utf8}else{Remove-Item $p}";
+    shells_run(&format!("{}$b=@'\n{PS_BLOCK}'@; $e=Get-ExecutionPolicy -List | Where-Object {{$_.Scope -ne 'Process' -and $_.ExecutionPolicy -ne 'Undefined'}} | Select-Object -First 1; if([string]$e.ExecutionPolicy -match '^(RemoteSigned|Unrestricted|Bypass)$'){{{add}}}elseif((Test-Path $p) -and ([string](Get-Content $p -Raw)).Contains('# >>> topbar >>>')){{{remove}}}", ps_strip()))
 }
 
 pub(crate) fn profile_uninstall() -> Result<(), String> {

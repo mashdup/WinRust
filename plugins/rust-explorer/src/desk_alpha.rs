@@ -391,7 +391,7 @@ unsafe fn refresh_layout(list: HWND, cw: i32, ch: i32) {
         } else {
             let mut pt = POINT { x: 0, y: 0 };
             if SendMessageW(list, LVM_GETITEMPOSITION, i, &mut pt as *mut _ as isize) == 0 { continue; }
-            (pt.x + cell_w / 2, pt.y + ui::sc(4))
+            (pt.x + icon_px / 2, pt.y + ui::sc(4)) // the position is the icon's, not the cell's (desk::cell_inset)
         };
         let st_bits = SendMessageW(list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) as u32;
         let (sel, drop_lit) = ((st_bits & LVIS_SELECTED) != 0, (st_bits & LVIS_DROPHILITED) != 0);

@@ -103,6 +103,27 @@ pub(super) fn open_code(what: &Path) {
     if let Some(exe) = code() { let _ = std::process::Command::new(exe).arg(what).spawn(); }
 }
 
+/// Where a shortcut points, when that still exists ("Open file location" on a .lnk).
+pub(super) fn link_target(lnk: &Path) -> Option<PathBuf> {
+    use windows::{core::{Interface, PCWSTR}, Win32::{System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ}, UI::Shell::{IShellLinkW, ShellLink}}};
+    if !lnk.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) { return None; }
+    unsafe {
+        let l: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        l.cast::<IPersistFile>().ok()?.Load(PCWSTR(w(&lnk.to_string_lossy()).as_ptr()), STGM_READ).ok()?;
+        let mut b = [0u16; 1024];
+        l.GetPath(&mut b, ptr::null_mut(), 0).ok()?; // no resolve: a dead link must not make the menu wait
+        let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+        let t = PathBuf::from(String::from_utf16_lossy(&b[..n]));
+        (n > 0 && t.exists()).then_some(t)
+    }
+}
+
+/// Opens a folder window on `target`'s folder with it selected (the file manager's own `/select` command line).
+pub(super) fn show_in_folder(target: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).raw_arg(format!("/select,\"{}\"", target.display())).spawn();
+}
+
 /// "Copy as path" as Explorer writes it: quoted, one per line.
 pub(super) fn path_text(paths: &[PathBuf]) -> String {
     paths.iter().map(|p| format!("\"{}\"", p.display())).collect::<Vec<_>>().join("\r\n")
@@ -123,6 +144,9 @@ pub(super) fn quick_menu(h: HWND, paths: &[PathBuf], extra: &[(u32, &str)], at: 
             add(MENU_OPEN_WITH, "\u{E7AC}", t!("Открыть с помощью…", "Open with…", pt: "Abrir com…", zh: "打开方式…", es: "Abrir con…", de: "Öffnen mit…", fr: "Ouvrir avec…"));
         }
         reuse(MENU_WALLPAPER, "\u{E7F4}");
+        if single && link_target(&paths[0]).is_some() {
+            add(MENU_LOCATION, "\u{E838}", t!("Открыть расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在的位置", es: "Abrir ubicación del archivo", de: "Dateispeicherort öffnen", fr: "Ouvrir l’emplacement du fichier"));
+        }
         menu::sep(m);
         add(MENU_CUT, "\u{E8C6}", t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切", es: "Cortar", de: "Ausschneiden", fr: "Couper"));
         add(MENU_COPY, "\u{E8C8}", t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制", es: "Copiar", de: "Kopieren", fr: "Copier", tr: "Kopyala", tw: "複製"));
@@ -174,27 +198,33 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
     // Windows' menu waits for every extension before it shows. It comes first only when there is nothing of ours to offer
     // (a phone, a running job) or with Shift, which asks for its extended verbs.
     let picked = if extra.is_empty() || unsafe { GetKeyState(0x10) } < 0 {
-        sh::show(h, paths, extra, at)
+        sh::show(h, paths, extra, at, true)
     } else {
         match quick_menu(h, paths, extra, at) {
             0 => return,
-            MENU_MORE => sh::show(h, paths, extra, at),
+            MENU_MORE => sh::show(h, paths, extra, at, true),
             id => Ok(sh::MenuChoice::Custom(id)),
         }
     };
     match picked {
         Ok(sh::MenuChoice::Custom(MENU_OPEN)) => for p in paths { unsafe { activate(h, p.clone(), p.is_dir()) } },
-        Ok(sh::MenuChoice::Custom(MENU_OPEN_WITH)) => {
-            let before = sh::top_windows();
-            unsafe { ShellExecuteW(h, w("openas").as_ptr(), w(&paths[0].to_string_lossy()).as_ptr(), ptr::null(), ptr::null(), SW_SHOWNORMAL) };
-            sh::keep_on_screen(before);
-        }
+        Ok(sh::MenuChoice::Custom(MENU_OPEN_WITH)) => openwith::open_with(h, &paths[0]),
         Ok(sh::MenuChoice::Custom(id @ (MENU_CUT | MENU_COPY))) => if let Err(e) = sh::clip_set(h, paths, id == MENU_CUT) { warn(h, &e.message()) },
         Ok(sh::MenuChoice::Custom(MENU_COPY_PATH)) => if let Err(e) = sh::clip_text(h, &path_text(paths)) { warn(h, &e.message()) },
-        Ok(sh::MenuChoice::Custom(MENU_DELETE)) => {
-            let _ = sh::fileop(h, sh::Op::Delete, paths, &dir.to_path_buf());
+        Ok(sh::MenuChoice::Custom(MENU_DELETE)) | Ok(sh::MenuChoice::Delete) => {
+            delete_to_bin(h, paths, dir);
             reload(h);
         }
+        Ok(sh::MenuChoice::Paste) => {
+            let target = match paths { [p] if p.is_dir() => p.clone(), _ => dir.to_path_buf() };
+            paste(h, &target);
+            reload(h);
+        }
+        Ok(sh::MenuChoice::Shell { mutates }) => {
+            if mutates { record_unsupported(); }
+            reload(h);
+        }
+        Ok(sh::MenuChoice::Custom(MENU_LOCATION)) => if let Some(t) = link_target(&paths[0]) { show_in_folder(&t) },
         Ok(sh::MenuChoice::Custom(MENU_PROPERTIES)) => properties(&paths[0]),
         Ok(sh::MenuChoice::Custom(MENU_WALLPAPER)) => set_wallpaper(h, &paths[0]),
         Ok(sh::MenuChoice::Custom(MENU_CMD)) => open_cmd(here),
@@ -203,7 +233,7 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
         Ok(sh::MenuChoice::Custom(MENU_PS_ADMIN)) => open_admin(h, here, true),
         Ok(sh::MenuChoice::Custom(MENU_CODE)) => open_code(&paths[0]),
         Ok(sh::MenuChoice::Custom(MENU_PIN)) => { if let Some(action) = pin { edit_pin(h, &paths[0], action); } }
-        Ok(sh::MenuChoice::Custom(MENU_RENAME)) => unsafe {
+        Ok(sh::MenuChoice::Custom(MENU_RENAME)) | Ok(sh::MenuChoice::Rename) => unsafe {
             let (list, ..) = selected();
             let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
             if i >= 0 {
@@ -245,7 +275,7 @@ fn pins_saved(h: HWND, saved: std::io::Result<()>) {
 pub(super) fn nav_menu(h: HWND, path: PathBuf, pinned_row: bool, at: POINT) {
     if sh::is_portable(&path) { return; }
     let extra = [(MENU_PIN, pins::Action::Unpin.label())];
-    match sh::show(h, std::slice::from_ref(&path), if pinned_row { &extra } else { &[] }, pinned_row.then_some(at)) {
+    match sh::show(h, std::slice::from_ref(&path), if pinned_row { &extra } else { &[] }, pinned_row.then_some(at), false) {
         Ok(sh::MenuChoice::Custom(MENU_PIN)) => edit_pin(h, &path, pins::Action::Unpin),
         Ok(_) => ui::nav_refresh(), // e.g. a drive was ejected
         Err(_) if pinned_row => unsafe {

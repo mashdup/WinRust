@@ -61,6 +61,14 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
         GetClientRect(hwnd, &mut rc);
         // an open list takes the click: an item is chosen, anywhere else only closes it
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+            let search = GetDlgItem(hwnd, APP_SEARCH);
+            if !search.is_null() {
+                let r = search_rect(rc.right, APP.with_borrow(|a| a.dpi)).0;
+                if PtInRect(&r, POINT { x, y }) != 0 {
+                    SetFocus(search);
+                    return 0;
+                }
+            }
         if let Some(picked) = APP.with_borrow_mut(|a| {
             let it = pick_item(a, rc.right, rc.bottom, x, y);
             a.pick.take().map(|pk| it.map(|i| (pk.op, i)))
@@ -77,7 +85,7 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
                 a.msg = None;
             }
         });
-        match click((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32, rc.right) {
+        match click(x, y, rc.right) {
             Some(Act::Do(Op::Radio)) => {
                 wifi::set_radio(!RADIO.get().is_some_and(|r| r.0));
                 SetTimer(hwnd, 2, 1500, None);
@@ -161,6 +169,16 @@ pub(super) unsafe fn on_keydown(hwnd: HWND, wp: WPARAM) -> LRESULT {
                     choose(hwnd, op, i);
                 }
                 InvalidateRect(hwnd, null(), 0);
+            }
+            VK_F if GetKeyState(VK_CONTROL as i32) < 0 && APP.with_borrow(|a| a.page == APPS_PAGE) => {
+                let search = GetDlgItem(hwnd, APP_SEARCH);
+                SetFocus(search);
+                SendMessageW(search, EM_SETSEL, 0, -1);
+            }
+            VK_ESCAPE if APP.with_borrow(|a| a.page == APPS_PAGE && !a.app_query.is_empty()) => {
+                let search = GetDlgItem(hwnd, APP_SEARCH);
+                SetWindowTextW(search, wide("").as_ptr());
+                SetFocus(search);
             }
             VK_ESCAPE => {
                 if APP.with_borrow(|a| a.pending > 0) {

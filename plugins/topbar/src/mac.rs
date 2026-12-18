@@ -880,12 +880,16 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let rest = icon_rest();
     let mid = h / 2;
     let n = primary_n() as i32;
-    let tile = |x: i32, w: i32| RECT { left: x + sc(4), top: sc(3), right: x + w - sc(4), bottom: h - sc(3) };
+    let tile = |x: i32, w: i32| {
+        let m = (w / 6).min(sc(4));
+        RECT { left: x + m, top: sc(3), right: x + w - m, bottom: h - sc(3) }
+    };
     let lit = |k: i32, on: bool| hv(k, on) * 0.1 + press_t(k) * 0.07;
 
     // Start
-    wash(dc, tile(l.start_x, l.bw), lit(0, hot == 0 || fly::is_open(fly::Kind::Start)), sc(9));
-    start_mark(dc, l.start_x as f32 + l.bw as f32 / 2.0, mid as f32, (rest * 0.56).round(), ink, 0.9 - 0.3 * press_t(0));
+    let start_w = l.btn_width(0);
+    wash(dc, tile(l.start_x, start_w), lit(0, hot == 0 || fly::is_open(fly::Kind::Start)), sc(9));
+    start_mark(dc, l.start_x as f32 + start_w as f32 / 2.0, mid as f32, (rest * 0.56).round(), ink, 0.9 - 0.3 * press_t(0));
 
     // search: a pill, or just the magnifier
     let (sx, sw, pill) = search();
@@ -912,17 +916,30 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     let _a = liquid::Span::new("    apps");
 
     // the apps: a tile behind the one in front, a short line under each running one
+    let a0 = apps_x0();
+    let apps_limit = (l.apps.0 - divider_room()).max(a0);
+    let app_rest = if l.bw >= cell() {
+        rest
+    } else {
+        let air = (sc(18) as f32 * l.bw as f32 / cell().max(1) as f32).round().clamp(sc(4) as f32, sc(18) as f32);
+        rest.min((l.bw as f32 - air).max(sc(10) as f32))
+    };
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, a0, 0, apps_limit, h);
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().take(PRIMARY_N.get()).enumerate().skip(1) {
             let k = i as i32;
             let x = l.btn_pos(k);
+            if x >= apps_limit {
+                break;
+            }
             let cx = x as f32 + l.bw as f32 / 2.0;
             let act = b.wins.contains(&fg);
             let tp = press_t(k);
             let key = b.pin.map(|p| -(p as isize) - 1).or_else(|| b.wins.first().map(|&w| w as isize)).unwrap_or(0);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
             wash(dc, tile(x, l.bw), if act { 0.13 } else { 0.0 } + lit(k, hot == k), sc(9));
-            let s = (rest * (0.7 + 0.3 * appear(key))).round();
+            let s = (app_rest * (0.7 + 0.3 * appear(key))).round();
             let lift = hop(key, !b.wins.is_empty(), att) * sc(4) as f32;
             let ic = match b.pin {
                 Some(p) => PINS.with_borrow(|pins| pins.get(p).map_or(null_mut(), |p| p.icon)),
@@ -934,14 +951,16 @@ pub(crate) unsafe fn paint(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
             }
             if !b.wins.is_empty() && i18n::style::glass_cfg().dots {
                 let min = b.wins.iter().all(|&w| IsIconic(w) != 0);
-                let w = if act { sc(14) } else { sc(5) } as f32;
+                let w = if act { sc(14).min((l.bw - sc(4)).max(sc(5))) } else { sc(5).min((l.bw - sc(2)).max(sc(3))) } as f32;
                 let t = (sc(4) as f32 * 0.5).max(2.0);
                 let (c, a) = if att { (pal().accent, 1.0) } else { (ink, if act { 0.78 } else if min { 0.3 } else { 0.46 }) };
                 fill_round(dc, cx - w / 2.0, h as f32 - sc(5) as f32 * 0.5 - t, w, t, t / 2.0, c, a);
             }
         }
     });
-    divider(dc, apps_end(n) + divider_room() / 2, h);
+    RestoreDC(dc, saved);
+    let apps_right = if n > 1 { (a0 + (n - 1) * l.bw).min(apps_limit) } else { a0 - divider_room() };
+    divider(dc, apps_right + divider_room() / 2, h);
 
     drop(_a);
     let _r = liquid::Span::new("    right");

@@ -423,6 +423,7 @@ pub fn night_helper() {
 #[derive(Clone)]
 pub struct App {
     pub name: String,
+    pub search_name: String,
     pub version: String,
     pub uninstall: String,
     pub date: String, // "YYYYMMDD", empty when the program did not say
@@ -522,24 +523,33 @@ fn app_icon(root: HKEY, key: &str, sub: &str, cmd: &str) -> Option<(String, i32)
 
 /// The programs of the classic list (HKLM 64/32-bit and HKCU), by name; components and updates are left out.
 pub fn programs() -> Vec<App> {
+    use windows_sys::Win32::System::Registry::{KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW};
+    // Read all fields through one handle per program, including early exits for hidden entries.
+    struct Key(HKEY);
+    impl Drop for Key {
+        fn drop(&mut self) { unsafe { RegCloseKey(self.0) }; }
+    }
     let base = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
     let wow = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
     let mut out: Vec<App> = vec![];
     for (root, path) in [(HKEY_LOCAL_MACHINE, base), (HKEY_LOCAL_MACHINE, wow), (HKEY_CURRENT_USER, base)] {
         for sub in sys::subkeys(root, path) {
-            let key = format!(r"{path}\{sub}");
-            let Some(name) = sys::string_long(root, &key, "DisplayName").filter(|n| !n.trim().is_empty()) else { continue };
-            let Some(cmd) = sys::string_long(root, &key, "UninstallString").filter(|c| !c.trim().is_empty()) else { continue };
-            if sys::dword(root, &key, "SystemComponent") == Some(1) || sys::string_long(root, &key, "ParentKeyName").is_some() {
+            let mut h = null_mut();
+            let path = wide(&format!(r"{path}\{sub}"));
+            if unsafe { RegOpenKeyExW(root, path.as_ptr(), 0, KEY_QUERY_VALUE, &mut h) } != ERROR_SUCCESS { continue; }
+            let key = Key(h);
+            let Some(name) = sys::string_long(key.0, "", "DisplayName").filter(|n| !n.trim().is_empty()) else { continue };
+            let Some(cmd) = sys::string_long(key.0, "", "UninstallString").filter(|c| !c.trim().is_empty()) else { continue };
+            if sys::dword(key.0, "", "SystemComponent") == Some(1) || sys::string_long(key.0, "", "ParentKeyName").is_some() {
                 continue;
             }
             if !out.iter().any(|a| a.name == name) {
-                let icon = app_icon(root, &key, &sub, &cmd);
-                out.push(App { date: sys::string(root, &key, "InstallDate").unwrap_or_default(), kb: sys::dword(root, &key, "EstimatedSize").unwrap_or(0), version: sys::string_long(root, &key, "DisplayVersion").unwrap_or_default(), name, uninstall: cmd, icon });
+                let icon = app_icon(key.0, "", &sub, &cmd);
+                out.push(App { date: sys::string(key.0, "", "InstallDate").unwrap_or_default(), kb: sys::dword(key.0, "", "EstimatedSize").unwrap_or(0), version: sys::string_long(key.0, "", "DisplayVersion").unwrap_or_default(), search_name: name.to_lowercase(), name, uninstall: cmd, icon });
             }
         }
     }
-    out.sort_by_key(|a| a.name.to_lowercase());
+    out.sort_by(|a, b| a.search_name.cmp(&b.search_name));
     out
 }
 

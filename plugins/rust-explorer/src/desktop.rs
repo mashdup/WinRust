@@ -284,3 +284,54 @@ pub(super) unsafe fn bg_menu(h: HWND, at: Option<POINT>) {
     }
     if id != 0 { reload(h); }
 }
+
+pub(super) struct DesktopGuard(HANDLE);
+
+impl Drop for DesktopGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+/// Atomic single-instance guard for `rust-explorer --desktop`: `FindWindowW` alone races while
+/// an earlier instance is still initializing or waiting in `wait_for_explorer`, leaving two
+/// `rs-desktop` windows fighting over `HWND_BOTTOM` on every click and drag.
+pub(super) fn claim_desktop_instance() -> Option<DesktopGuard> {
+    claim_named_desktop_mutex(r"Local\WinRust-RustExplorer-Desktop").filter(|_| unsafe {
+        FindWindowW(w("Progman").as_ptr(), w("rs-desktop").as_ptr()).is_null()
+    })
+}
+
+fn claim_named_desktop_mutex(name: &str) -> Option<DesktopGuard> {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let h = CreateMutexW(ptr::null(), 0, w(name).as_ptr());
+        let err = GetLastError();
+        if h.is_null() {
+            // ERROR_ACCESS_DENIED means an elevated desktop instance already owns the mutex.
+            return None;
+        }
+        if err == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return None;
+        }
+        Some(DesktopGuard(h))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::claim_named_desktop_mutex;
+
+    #[test]
+    fn desktop_mutex_allows_only_one_owner_until_dropped() {
+        let name = format!(r"Local\WinRust-RustExplorer-Desktop-Test-{}", std::process::id());
+        let first = claim_named_desktop_mutex(&name);
+        assert!(first.is_some(), "first desktop claim should succeed");
+        assert!(claim_named_desktop_mutex(&name).is_none(), "second desktop claim must be rejected while first lives");
+        drop(first);
+        assert!(claim_named_desktop_mutex(&name).is_some(), "desktop claim should succeed again after release");
+    }
+}

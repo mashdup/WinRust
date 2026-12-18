@@ -16,7 +16,7 @@ use windows_sys::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-/// The file name of the last saved region, for the bar's notice (taken by `clip_notice`).
+/// The file of the last saved region ("": clipboard only), for the bar's notice (taken by `clip_notice`).
 pub static DONE: Mutex<Option<String>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -27,6 +27,7 @@ struct St {
     h: i32,
     from: Option<(i32, i32)>,
     to: (i32, i32),
+    app: String, // the program that was in front, for %window
 }
 
 thread_local! {
@@ -80,7 +81,7 @@ unsafe fn run() {
     }
     DeleteObject(black);
     ReleaseDC(null_mut(), scr);
-    ST.set(Some(St { orig, dim, w, h, from: None, to: (0, 0) }));
+    ST.set(Some(St { orig, dim, w, h, from: None, to: (0, 0), app: super::window_name(GetForegroundWindow()) }));
 
     let (cls, hi) = (super::wide("WinRustClip"), GetModuleHandleW(null()));
     let mut wc: WNDCLASSW = std::mem::zeroed();
@@ -164,10 +165,11 @@ unsafe fn finish(hw: HWND) {
     DeleteDC(src);
     DeleteDC(dst);
     ReleaseDC(null_mut(), scr);
+    let app = ST.with_borrow(|s| s.as_ref().map(|s| s.app.clone())).unwrap_or_default();
     DestroyWindow_(hw); // the dimmed screen goes first; saving takes a moment
-    if let Some(name) = super::save_bitmap(piece) {
+    if let Some(path) = super::save_bitmap(piece, &app) {
         if let Ok(mut d) = DONE.lock() {
-            *d = Some(name);
+            *d = Some(path);
         }
         PostMessageW(super::BAR.load(Relaxed) as HWND, super::SNIP, 2, 0);
     }

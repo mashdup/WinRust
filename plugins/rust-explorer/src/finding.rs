@@ -128,41 +128,113 @@ pub(super) fn reset_thumbs() {
     }
 }
 
-/// Bytes under `p`, not following junctions or symlinks (they point elsewhere, often back up the tree); stops when `stale`.
-pub(super) fn tree_size(p: &std::path::Path, stale: &dyn Fn() -> bool) -> u64 {
-    const REPARSE: u32 = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
-    let Ok(rd) = fs::read_dir(p) else { return 0 };
-    let mut n = 0;
-    for e in rd.flatten() {
-        if stale() { return n; }
-        let Ok(m) = e.metadata() else { continue };
-        if m.file_attributes() & REPARSE != 0 { continue; }
-        n += if m.is_dir() { tree_size(&e.path(), stale) } else { m.len() };
+/// Walk in small batches. A fast SSD can otherwise drive hundreds of thousands
+/// of metadata operations just by pausing on Home. Share the budget across rows.
+fn tree_size(p: &Path, stale: impl Fn() -> bool, budget: &mut usize) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::{Foundation::{HANDLE, INVALID_HANDLE_VALUE}, Storage::FileSystem::*};
+    struct Search(HANDLE);
+    impl Drop for Search {
+        fn drop(&mut self) { unsafe { FindClose(self.0) }; }
     }
-    n
+    if stale() || fs::symlink_metadata(p).ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 { return None; }
+    // These are local, absolute paths. Use the extended form for deep subfolders.
+    const SEP: u16 = b'\\' as u16;
+    const DOT: u16 = b'.' as u16;
+    let mut root = Vec::new();
+    if matches!(p.components().next(), Some(std::path::Component::Prefix(k)) if matches!(k.kind(), std::path::Prefix::Disk(_))) {
+        root.extend(r"\\?\".encode_utf16());
+    }
+    root.extend(p.as_os_str().encode_wide().map(|c| if c == b'/' as u16 { SEP } else { c }));
+    let mut dirs = vec![root];
+    let mut n = 0u64;
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    while let Some(mut path) = dirs.pop() {
+        if *budget == 0 {
+            std::thread::yield_now();
+            *budget = 32;
+        }
+        *budget -= 1;
+        if stale() { return None; }
+        path.extend([SEP, b'*' as u16, 0]); // \*
+        let h = unsafe { FindFirstFileExW(path.as_ptr(), FindExInfoBasic, &mut data as *mut _ as _, FindExSearchNameMatch, std::ptr::null(), 0) };
+        if h == INVALID_HANDLE_VALUE { continue; }
+        let search = Search(h); // drop the search handle even on cancellation
+        path.truncate(path.len() - 2);
+        loop {
+            if stale() { return None; }
+            if data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+                if data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                    n = n.saturating_add((u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow));
+                } else {
+                    let name = data.cFileName.split(|&c| c == 0).next()?;
+                    if name != [DOT] && name != [DOT, DOT] {
+                        let mut child = Vec::with_capacity(path.len() + name.len() + 3);
+                        child.extend_from_slice(&path);
+                        child.extend_from_slice(name);
+                        dirs.push(child);
+                    }
+                }
+            }
+            if unsafe { FindNextFileW(search.0, &mut data) } == 0 { break; }
+        }
+    }
+    Some(n)
 }
 
 /// Fills the Size column of the folders in `dir` in the background, one folder at a time; a new listing stops it.
 /// shortcut: walks with read_dir (no MFT, no cache); a drive root or spinning HDD is skipped so navigating folders
 /// does not saturate mechanical disks with recursive seeks.
 pub(super) fn folder_sizes(h: HWND, dir: PathBuf, names: Vec<String>) {
-    if desk() || dir.parent().is_none() || names.is_empty() || jobs::seek_penalty(&dir) { return; }
+    if desk() || dir.parent().is_none() || names.is_empty() || this_pc(&dir) || sh::is_portable(&dir)
+        || dir.to_string_lossy().starts_with(r"\\") { return; }
     static DIRSIZE_TX: std::sync::OnceLock<std::sync::mpsc::Sender<(u32, usize, PathBuf, Vec<String>)>> = std::sync::OnceLock::new();
     let tx = DIRSIZE_TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<(u32, usize, PathBuf, Vec<String>)>();
         std::thread::spawn(move || {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
             for (era, hw, dir, names) in rx {
                 let stale = || GEN.load(Relaxed) != era;
                 if stale() { continue; }
+                // Probing the volume can block. Keep it off the UI thread.
+                if jobs::seek_penalty(&dir) { continue; }
+                let mut budget = 32;
                 for name in names {
                     if stale() { break; }
-                    let n = tree_size(&dir.join(&name), &stale);
+                    let Some(n) = tree_size(&dir.join(&name), stale, &mut budget) else { continue };
                     if stale() { break; }
-                    unsafe { PostMessageW(hw as HWND, WM_DIRSIZE, Box::into_raw(Box::new((era, name, n))) as usize, 0) };
+                    let reply = Box::into_raw(Box::new((era, name, n)));
+                    if unsafe { PostMessageW(hw as HWND, WM_DIRSIZE, reply as usize, 0) } == 0 {
+                        unsafe { drop(Box::from_raw(reply)) };
+                        break;
+                    }
                 }
             }
         });
         tx
     });
     let _ = tx.send((GEN.load(Relaxed), h as usize, dir, names));
+}
+
+#[test]
+fn folder_sizes_yield_between_batches_and_drop_cancelled_totals() {
+    let root = env::temp_dir().join(format!("rx-totals-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let nested = root.join("音楽".repeat(100));
+    fs::create_dir(&nested).unwrap();
+    fs::write(root.join("a"), b"abc").unwrap();
+    fs::write(nested.join("b"), b"de").unwrap();
+    let mut budget = 1;
+    let total = tree_size(&root, || false, &mut budget);
+    let remaining = budget;
+    let calls = std::cell::Cell::new(0);
+    let cancelled = tree_size(&root, || calls.replace(calls.get() + 1) > 2, &mut budget);
+    fs::remove_file(nested.join("b")).unwrap();
+    fs::remove_file(root.join("a")).unwrap();
+    fs::remove_dir(nested).unwrap();
+    fs::remove_dir(root).unwrap();
+    assert_eq!(total, Some(5));
+    assert_eq!(remaining, 31);
+    assert_eq!(cancelled, None);
 }

@@ -200,7 +200,8 @@ pub(super) unsafe fn win_meta(w: HWND) -> (String, HICON) {
     if let Some(v) = META.with_borrow(|m| m.get(&(w as usize)).filter(|e| e.0 == pid && now.saturating_sub(e.1) < META_TTL).map(|e| (e.2.clone(), e.3))) {
         return v;
     }
-    let v = (win_aumid(w), win_icon(w));
+    let aumid = win_aumid(w);
+    let v = (aumid.clone(), win_icon(w, &aumid));
     META.with_borrow_mut(|m| {
         if m.len() > 512 {
             m.clear(); // closed windows never leave on their own
@@ -293,8 +294,7 @@ pub(super) fn refresh_status() {
         if gone {
             fly_refresh(); // the open overflow flyout kept drawing the dead icon until the pointer moved over it (#737)
         }
-        // explorer re-raises its own Shell_TrayWnd now and then; ours must stay in front so apps keep finding it first
-        SetWindowPos(HOST.get(), HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        sync_host(); // kept in front of explorer's Shell_TrayWnd, over the bar
     }
 }
 
@@ -389,9 +389,10 @@ pub(super) unsafe fn drag_target(hwnd: HWND, x: i32, y: i32) -> Option<DragButto
     let layout = layout(length);
     let count = primary_n() as i32;
     let lead = layout.lead - i32::from(i18n::style::start_left()); // the same slots as Layout::btn_pos
+    let limit = if mac_dock() { layout.apps.0 - mac::divider_room() } else { layout.apps.0 };
     let slot = if layout.btn_x.is_empty() {
-        drag_slot(axis, layout.x0, layout.bw, layout.gap, count, layout.apps.0, lead)
-    } else if count <= 1 || axis < layout.x0 || axis >= layout.apps.0 {
+        drag_slot(axis, layout.x0, layout.bw, layout.gap, count, limit, lead)
+    } else if count <= 1 || axis < layout.x0 || axis >= limit {
         None
     } else {
         let n = (count as usize).min(layout.btn_x.len());
@@ -417,11 +418,14 @@ pub(super) fn layout(w: i32) -> Layout {
         let sys = (power.0 - sys_w(), power.0);
         let wid = (sys.0 - g - widgets::width(), sys.0 - g);
         let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
-        let bw = mac::cell();
+        let start_w = mac::cell();
         let n = primary_n() as i32;
         let a0 = mac::apps_x0();
+        let room = (apps.0 - mac::divider_room() - a0).max(0);
+        let bw = fit::dock_cell(n - 1, room, start_w, sc(16));
         let btn_x = (0..n).map(|i| if i == 0 { pad } else { a0 + (i - 1) * bw }).collect();
-        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, btn_x, btn_w: vec![bw; n as usize], edge: false };
+        let btn_w = (0..n).map(|i| if i == 0 { start_w } else { bw }).collect();
+        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, btn_x, btn_w, edge: false };
     }
     let gap = sc(4);
     let clock = (w - sc(6) - clock_w(), w - sc(6));
@@ -507,7 +511,7 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         let n = primary_n() as i32;
         let (sx, sw, _) = mac::search();
         let (tx, tw) = mac::taskview();
-        if x < l.start_x + l.bw {
+        if x < l.start_x + l.btn_width(0) {
             return 0; // Start reaches to the bar's left end
         }
         if sw > 0 && x >= sx && x < sx + sw {
@@ -521,7 +525,8 @@ pub(super) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
             return BELL;
         }
         let a0 = mac::apps_x0();
-        if x >= a0 && x < a0 + (n - 1) * l.bw {
+        let apps_end = (a0 + (n - 1) * l.bw).min(l.apps.0 - mac::divider_room());
+        if n > 1 && x >= a0 && x < apps_end {
             return 1 + (x - a0) / l.bw;
         }
         if x < l.apps.0 {

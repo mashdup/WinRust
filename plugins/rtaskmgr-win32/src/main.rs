@@ -219,6 +219,8 @@ fn main() {
         th: theme(true),
         rows: vec![],
         sel: None,
+        hold: None,
+        hover_list: false,
         expanded: HashSet::new(),
         sorts: HashMap::from([(Page::Processes, (cfg.sort.min(7), cfg.desc))]),
         search: String::new(),

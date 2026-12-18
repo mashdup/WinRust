@@ -141,6 +141,11 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
     if n >= 0 {
         let k = &*(l as *const KBDLLHOOKSTRUCT);
         let down0 = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
+        // the settings window waits for the new screenshot hotkey
+        if down0 && settings::record_key(k.vkCode) {
+            WIN_ALONE.store(false, Relaxed); // Win+something: letting Win go must not open Start
+            return 1;
+        }
         // the island shows Caps Lock and the volume the moment the key goes down (the keys do their work as ever)
         if k.vkCode == VK_CAPITAL as u32 {
             static HELD: AtomicBool = AtomicBool::new(false); // a held key repeats, but switches only once
@@ -164,7 +169,8 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             }
             if k.vkCode == VK_SNAPSHOT as u32 && k.flags & LLKHF_INJECTED != 0 {
                 if down0 {
-                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, 1, 0);
+                    let alt = GetAsyncKeyState(VK_MENU as i32) < 0;
+                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, if alt { 3 } else { 1 }, 0);
                 }
                 return 1;
             }
@@ -213,16 +219,27 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                     return 1;
                 }
             }
-            let capture = crate::snip::owned(opt(Opt::NoSnip) != 0, EXPLORER_UP.load(Relaxed), k.vkCode, down0, held(VK_LWIN) || held(VK_RWIN), held(VK_SHIFT));
+            let mods = [(VK_CONTROL, shotcfg::CTRL), (VK_SHIFT, shotcfg::SHIFT), (VK_MENU, shotcfg::ALT), (VK_LWIN, shotcfg::WIN), (VK_RWIN, shotcfg::WIN)].into_iter().filter(|&(vk, _)| held(vk)).fold(0, |m, (_, bit)| m | bit);
+            let capture = crate::snip::owned(opt(Opt::NoSnip) != 0, EXPLORER_UP.load(Relaxed), opt(Opt::ShotAlways) != 0, opt(Opt::ShotKey), k.vkCode, down0, mods);
             if let Some(capture) = capture {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
-                    if capture == crate::snip::Snip::WinShiftS {
+                    if capture == crate::snip::Snip::Region {
                         // a key between Win down and up, so Windows does not open its Start menu on the release
                         keybd_event(0xE8, 0, 0, 0);
                         keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
                     }
-                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, (capture == crate::snip::Snip::PrtSc) as usize, 0); // wp 1: PrtSc, 0: Win+Shift+S
+                    if mods & (shotcfg::ALT | shotcfg::WIN) != 0 {
+                        // as for Win above: a key in between, so letting Alt go does not open the window's menu
+                        keybd_event(0xE8, 0, 0, 0);
+                        keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    }
+                    let wp = match capture {
+                        crate::snip::Snip::Region => 0,
+                        crate::snip::Snip::Screen => 1,
+                        crate::snip::Snip::Window => 3,
+                    };
+                    PostMessageW(BAR.load(Relaxed) as HWND, SNIP, wp, 0);
                 }
                 return 1;
             }
@@ -288,8 +305,8 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 }
                 return 1;
             }
-            // Win+S: our search card when it runs (rust-search switches Windows' own search off, so Win+S opened nothing)
-            if k.vkCode == b'S' as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
+            // Win+S / Win+Q: our search card when it runs (rust-search switches Windows' own search off, so they opened nothing)
+            if matches!(k.vkCode, 0x53 | 0x51) && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
                 let h = FindWindowW(wide("rs_launcher").as_ptr(), null());
                 if !h.is_null() {
                     if down0 {

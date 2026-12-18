@@ -6,12 +6,48 @@ use super::*;
 pub(super) fn size(k: Kind) -> (i32, i32) {
     match k {
         Kind::Quick if crate::mac() => (QW, sl_top() + 44 * sliders() + Q_OUT + 6 + 60 + 10 + 36 + QM),
-        Kind::Quick => (360, SL_TOP + 44 * sliders() + OUTPUT_H + 12 + (MEDIA_H - 8) + 12 + 48),
+        Kind::Quick => (360, sl_top() + 44 * sliders() + OUTPUT_H + 12 + (MEDIA_H - 8) + 12 + 48),
         Kind::Cal => (330, CAL_H + REM_H + NOTES_H),
         Kind::Wifi => (360, wifi_rows().2),
         Kind::Start => (start_w(), start_h()),
         Kind::Menu => (mw(), menu_rows().1),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct TileCaps {
+    pub wifi: bool,
+    pub bluetooth: bool,
+    pub airplane: bool,
+    pub hotspot: bool,
+}
+
+pub(super) fn tile_caps() -> TileCaps {
+    TileCaps {
+        wifi: crate::quick::has_wifi(),
+        bluetooth: crate::quick::has_bluetooth(),
+        airplane: crate::quick::has_airplane(),
+        hotspot: crate::quick::has_hotspot(),
+    }
+}
+
+/// Filters the saved 9-tile order down to the tiles supported by this PC's hardware.
+pub(super) fn visible_order(order: [u8; TILES as usize], caps: TileCaps) -> Vec<u8> {
+    order.into_iter().filter(|&id| match id {
+        0 => caps.wifi,
+        1 => caps.bluetooth,
+        2 => caps.airplane,
+        6 => caps.hotspot,
+        _ => true,
+    }).collect()
+}
+
+pub(super) fn visible_tiles() -> Vec<u8> {
+    visible_order(order(), tile_caps())
+}
+
+pub(super) fn tile_rows_for(visible_count: usize) -> i32 {
+    visible_count.div_ceil(3).max(1) as i32
 }
 
 /// Three quarters of a ring, starting at `angle` degrees, in the middle of `b`.
@@ -59,7 +95,7 @@ pub(super) fn out_row(w: i32, y: i32) -> RECT {
 
 /// The first slider's row.
 pub(super) fn sl_top() -> i32 {
-    if crate::mac() { Q_ROUND_Y + Q_ROUND.1 + 6 } else { SL_TOP }
+    if crate::mac() { Q_ROUND_Y + Q_ROUND.1 + 6 } else { 16 + TILE_DY * tile_rows_for(visible_tiles().len()) + 4 }
 }
 
 /// Width and height of the tile in grid place `p`, unscaled.
@@ -67,26 +103,27 @@ pub(super) fn slot_size(p: usize) -> (i32, i32) {
     if !crate::mac() { (TILE_W, TILE_H) } else if p < 4 { Q_WIDE } else { Q_ROUND }
 }
 
-/// The grid place of a tile.
+/// The grid place of a visible tile.
 pub(super) fn place_of(id: u8) -> usize {
-    order().iter().position(|&x| x == id).unwrap_or(0)
+    visible_tiles().iter().position(|&x| x == id).unwrap_or(0)
 }
 
-/// The tile as it lies in the grid, scaled.
-pub(super) fn tile_rect(id: u8) -> RECT {
-    let p = place_of(id);
+/// The tile as it lies in the grid, scaled; `None` when hidden on this PC.
+pub(super) fn tile_rect(id: u8) -> Option<RECT> {
+    let p = visible_tiles().iter().position(|&x| x == id)?;
     let ((l, t), (w, h)) = (slot(p), slot_size(p));
-    r(l, t, l + w, t + h)
+    Some(r(l, t, l + w, t + h))
 }
 
 /// Where the arrow to a tile's list or settings page is, if it has one in this place.
 pub(super) fn more_rect(id: u8) -> Option<(RECT, Act)> {
     let a = more(id)?;
-    let (l, t) = tile_at(id);
+    let p = visible_tiles().iter().position(|&x| x == id)?;
+    let (l, t) = slot(p);
     if !crate::mac() {
         return Some((r(l + 66, t + 8, l + 96, t + 38), a));
     }
-    (place_of(id) < 4).then(|| (r(l + Q_WIDE.0 - 36, t + 15, l + Q_WIDE.0 - 6, t + 45), a))
+    (p < 4).then(|| (r(l + Q_WIDE.0 - 36, t + 15, l + Q_WIDE.0 - 6, t + 45), a))
 }
 
 /// The saved order; unknown and repeated ids are skipped and tiles it does not name follow in their usual order.
@@ -141,15 +178,15 @@ pub(super) fn slot(p: usize) -> (i32, i32) {
     }
 }
 
-/// Top left of a tile, in unscaled pixels.
-pub(super) fn tile_at(id: u8) -> (i32, i32) {
-    slot(order().iter().position(|&x| x == id).unwrap_or(0))
+/// Top left of a visible tile, in unscaled pixels; `None` when hidden on this PC.
+pub(super) fn tile_at(id: u8) -> Option<(i32, i32)> {
+    visible_tiles().iter().position(|&x| x == id).map(slot)
 }
 
-/// The tile whose place is under client point `x, y`.
+/// The visible tile whose place is under client point `x, y`.
 pub(super) fn tile_under(x: i32, y: i32) -> Option<u8> {
-    (0..TILES).find(|&i| {
-        let rc = tile_rect(i);
+    visible_tiles().into_iter().find(|&i| {
+        let Some(rc) = tile_rect(i) else { return false };
         x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
     })
 }
@@ -170,21 +207,26 @@ pub(super) fn glide(from: f32, to: f32, dt: f32) -> f32 {
 pub(super) unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
     let now = now_ms();
     let dt = now.saturating_sub(TILE_T.replace(now)) as f32; // a long gap (the panel just opened) snaps them in place
-    let grab = TILE_GRAB.get().filter(|&g| dragging(g));
+    let caps = tile_caps();
+    let grab = TILE_GRAB.get().filter(|&g| dragging(g) && tile_at(g.0).is_some());
     let o = match grab {
         Some((t, _, (x, y))) => tile_under(x, y).map_or(order(), |u| moved(order(), t, u)),
         None => order(),
     };
+    let vis = visible_order(o, caps);
     let mut pos = TILE_POS.get();
     for (id, p) in pos.iter_mut().enumerate() {
+        let Some(vis_pos) = vis.iter().position(|&x| x as usize == id) else {
+            continue;
+        };
         let to = match grab {
             Some((t, (dx, dy), (x, y))) if t as usize == id => {
-                let (l, tp) = tile_at(t);
+                let (l, tp) = tile_at(t).unwrap_or_else(|| slot(vis_pos));
                 let s = sc(100) as f32 / 100.0;
                 (l as f32 + (x - dx) as f32 / s, tp as f32 + (y - dy) as f32 / s)
             }
             _ => {
-                let (l, tp) = slot(o.iter().position(|&x| x as usize == id).unwrap_or(0));
+                let (l, tp) = slot(vis_pos);
                 (l as f32, tp as f32)
             }
         };
@@ -209,7 +251,7 @@ pub(super) fn media_card(w: i32) -> RECT {
         let t = sl_top() + 44 * sliders() + Q_OUT + 6;
         return r(QM, t, w - QM, t + 60);
     }
-    let t = SL_TOP + 44 * sliders() + OUTPUT_H + 12;
+    let t = sl_top() + 44 * sliders() + OUTPUT_H + 12;
     r(16, t, w - 16, t + MEDIA_H - 8)
 }
 

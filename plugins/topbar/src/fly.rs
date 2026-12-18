@@ -6,6 +6,8 @@ mod radio;
 mod calendar;
 mod tiles;
 mod menus;
+mod admin;
+pub(super) use admin::start_admin_key;
 mod draw;
 pub(crate) use appicons::*;
 pub(crate) use start::*;
@@ -120,6 +122,7 @@ pub static PREVIEW: AtomicBool = AtomicBool::new(false); // `--preview`: stays o
 const READS_READY: u32 = WM_APP + 1;
 const WIFI_CHANGED: u32 = WM_APP + 2;
 const BRIGHTNESS_CHANGED: u32 = WM_APP + 3;
+const RADIOS_CHANGED: u32 = WM_APP + 4;
 static READ_TARGET: AtomicIsize = AtomicIsize::new(0);
 /// The names apps go by in the Start menu, once load_apps has read it: by exe path and by store app id (both lower case).
 pub(crate) static APP_NAMES: Mutex<Option<(std::collections::HashMap<String, String>, std::collections::HashMap<String, String>)>> = Mutex::new(None);
@@ -267,6 +270,9 @@ fn networks_changed() {
 /// A radio operation has finished. Ask the current panel for a fresh list, never publish old data.
 pub(crate) fn wifi_changed() { wake_reads(WIFI_CHANGED); }
 
+/// Radio presence or state finished refreshing in `quick`: resize and repaint Quick Settings if open.
+pub(crate) fn radios_changed() { wake_reads(RADIOS_CHANGED); }
+
 unsafe fn deliver_reads(hw: HWND, k: Kind) {
     let generation = READ_GENERATION.get();
     let quick = QUICK_READ.with_borrow_mut(|slot| slot.take(generation));
@@ -397,7 +403,6 @@ const TILE_H: i32 = 84;
 const TILE_DX: i32 = TILE_W + 8;
 const TILE_DY: i32 = TILE_H + 8;
 
-const SL_TOP: i32 = 16 + TILE_DY * 3 + 4; // the sliders' first row, under the tiles
 const SL_PCT_W: i32 = 46; // room at the right end of a slider row for its percentage label
 const OUTPUT_H: i32 = 36;
 const MEDIA_H: i32 = 68; // the player card (and its gap) under the sliders
@@ -409,10 +414,12 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
     let (w, h) = size(k);
     match k {
         Kind::Quick => {
-            // a 3x3 grid of tiles; Wi-Fi, Bluetooth and the hotspot have a round "more" button in the corner (found first: act_at searches backwards)
+            // 3-column grid of supported tiles; Wi-Fi, Bluetooth and the hotspot have a round "more" button in the corner (found first: act_at searches backwards)
             let mut v = vec![];
-            for i in 0..TILES {
-                v.push((tile_rect(i), Act::Tile(i)));
+            for i in visible_tiles() {
+                if let Some(rc) = tile_rect(i) {
+                    v.push((rc, Act::Tile(i)));
+                }
                 v.extend(more_rect(i));
             }
             let mc = media_card(w);
@@ -437,6 +444,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 v.push((r(w - QM - 36, h - QM - 36, w - QM, h - QM), Act::Settings("ms-settings:")));
                 return v;
             }
+            let mut y = sl_top();
             if BRIGHT.get() >= 0 {
                 v.push((r(64, y, w - 24, y + 40), Act::BrightSlide));
                 y += 44;
@@ -741,6 +749,28 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
     unsafe { SetWindowPos(FH.get(), null_mut(), x, y + rise, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
 }
 
+/// Moves the just opened menu next to another monitor's bar (`bar`, screen coordinates) and centres it on screen x `cx`:
+/// a right click on that bar opens its menu over the click, the way a right click on the primary bar does.
+pub(crate) fn move_menu(cx: i32, bar: RECT, top: bool) {
+    if !is_open(Kind::Menu) {
+        return;
+    }
+    let (w, h) = (sc(size(Kind::Menu).0), sc(size(Kind::Menu).1));
+    let mut mi: MONITORINFO = unsafe { zeroed() };
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    let (lo, hi, mtop) = if unsafe { GetMonitorInfoW(MonitorFromRect(&bar, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0 {
+        (mi.rcMonitor.left, mi.rcMonitor.right, mi.rcMonitor.top)
+    } else {
+        (bar.left, bar.right, bar.top)
+    };
+    let x = (cx - w / 2).min(hi - w - sc(8)).max(lo + sc(8));
+    let y = if top { bar.bottom + sc(8) } else { bar.top - sc(8) - h }.max(mtop + sc(8));
+    FIN.set((x, y));
+    FIN_TOP.set(top);
+    let rise = if crate::mac() { 0 } else { sc(14) };
+    unsafe { SetWindowPos(FH.get(), null_mut(), x, y + rise, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+}
+
 /// Preserve the monitor and the edge the flyout was attached to, including during its slide-in.
 unsafe fn resize_state_panel(hw: HWND, k: Kind) {
     let (w, h) = (sc(size(k).0), sc(size(k).1));
@@ -771,6 +801,21 @@ unsafe fn begin_state_reads(hw: HWND, k: Kind) {
 }
 
 pub fn toggle(k: Kind) {
+    open_panel(k, None);
+}
+
+/// A standalone preview has no sign-in scan. Prepare the hidden flyout in
+/// parallel with that scan, but always finish loading before its first paint.
+pub fn preview_start(mut catalog: Option<std::thread::JoinHandle<()>>) {
+    if catalog.is_none() { load_apps(); }
+    if crate::mac() {
+        // Glass sizes the window by its favorites, which need the catalog.
+        if let Some(job) = catalog.take() { job.join().unwrap(); }
+    }
+    open_panel(Kind::Start, catalog);
+}
+
+fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
     // one — the button looks dead until the bar restarts.
@@ -793,8 +838,10 @@ pub fn toggle(k: Kind) {
         NOTE.set(String::new());
         CONFIRM.set(-1);
         OVER.set(None);
-        let t = display_now();
-        CAL.set((t.wYear as i32, t.wMonth as i32));
+        if k == Kind::Cal {
+            let t = display_now();
+            CAL.set((t.wYear as i32, t.wMonth as i32));
+        }
         SELDAY.set((0, 0, 0)); // each opening starts on today
         REM_TEXT.set(String::new());
         REM_PAST.set(false);
@@ -815,7 +862,7 @@ pub fn toggle(k: Kind) {
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
                 let empty = APPS.lock().unwrap().is_empty();
                 let stale = now_ms().saturating_sub(LAST_APPS_LOAD.load(Relaxed)) >= 60_000;
-                if empty || stale {
+                if catalog.is_none() && (empty || stale) {
                     // refresh at most once a minute, never blocking Start open and not while it slides in
                     std::thread::spawn(move || {
                         if !empty {
@@ -828,7 +875,8 @@ pub fn toggle(k: Kind) {
             _ => {}
         }
         crate::liquid::note("open: state read");
-        let (w, h) = (sc(size(k).0), sc(size(k).1));
+        let (w, h) = size(k);
+        let (w, h) = (sc(w), sc(h));
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let x = if vert() { side_x(w) } else { match k {
             Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 },
@@ -862,8 +910,10 @@ pub fn toggle(k: Kind) {
                 ChangeWindowMessageFilterEx(hw, m, MSGFLT_ALLOW, null_mut());
             }
             START_HW.store(hw as isize, Relaxed);
-            drain_ready_icons(); // absorb any icons pre-warmed at startup before the first paint
-            enqueue_missing_icons(); // ...and warm whatever is left, so a scroll never shows a blank row
+            if catalog.is_none() {
+                drain_ready_icons(); // absorb icons pre-warmed at startup before the first paint
+                enqueue_missing_icons();
+            }
         }
         FIN.set((x, fy));
         FIN_TOP.set(at_top());
@@ -881,6 +931,12 @@ pub fn toggle(k: Kind) {
         crate::liquid::note("open: window made");
         ShowWindow(hw, SW_SHOW);
         crate::liquid::note("open: shown");
+        if let Some(job) = catalog {
+            job.join().unwrap();
+            drain_ready_icons();
+            enqueue_missing_icons();
+            T0.set(now_ms()); // start the fade with the complete list
+        }
         if k == Kind::Start || glass {
             // The fade changes only opacity and position. Draw Start before it begins.
             // Glass: a layered window gets no paint message for being shown, so every panel but Start stayed empty
@@ -913,6 +969,16 @@ unsafe fn slide(a: Act, x: i32, rect: RECT) {
             set_brightness(v);
         }
     }
+}
+
+// Keep plain and elevated Enter on the same result, including the initial favourites view.
+fn enter_target() -> Act {
+    if SEL.get() == 0 && QUERY.with_borrow(|q| q.is_empty()) && fav_on()
+        && let Some(&ai) = favorites().first()
+    {
+        return Act::Fav(ai);
+    }
+    Act::App(SEL.get())
 }
 
 /// Starts the i-th app of the filtered Start list and counts the launch (search ranks by it). false = no such row.
@@ -1206,15 +1272,19 @@ unsafe fn mac_quick(dc: HDC, w: i32, h: i32, hot: &dyn Fn(Act) -> bool, [f_txt, 
     };
 
     let drawn = tiles_drawn();
-    let grab = TILE_GRAB.get().filter(|&g| dragging(g));
+    let vis = visible_tiles();
+    let grab = TILE_GRAB.get().filter(|&g| dragging(g) && vis.contains(&g.0));
     let lifted = grab.map(|g| g.0 as usize);
     // the place each tile is in, or is making for while one is dragged over the others; the dragged one keeps the
     // shape of the place it was taken from until it is dropped
-    let to = match grab {
-        Some((t, _, (x, y))) => tile_under(x, y).map_or(order(), |u| moved(order(), t, u)),
-        None => order(),
-    };
-    let mut ids: Vec<usize> = (0..tiles.len()).filter(|&i| Some(i) != lifted).collect();
+    let to = visible_order(
+        match grab {
+            Some((t, _, (x, y))) => tile_under(x, y).map_or(order(), |u| moved(order(), t, u)),
+            None => order(),
+        },
+        tile_caps(),
+    );
+    let mut ids: Vec<usize> = vis.into_iter().map(|i| i as usize).filter(|&i| Some(i) != lifted).collect();
     ids.extend(lifted); // last, so it passes over the others
     for i in ids {
         let (glyph, label, sub) = &tiles[i];
@@ -1709,6 +1779,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             });
             deliver_reads(hw, k);
         }
+        RADIOS_CHANGED if k == Kind::Quick => {
+            resize_state_panel(hw, k);
+            InvalidateRect(hw, null(), 0);
+        }
         WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
         WM_APP_ICON => {
@@ -1839,7 +1913,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 match tile_under(x, y) {
                     // not moved: a click (a drag that came back to its own place does nothing)
                     Some(i) if i == g.0 && !dragging((g.0, g.1, (x, y))) => {
-                        run_act(Act::Tile(i), tile_rect(i), x);
+                        if let Some(rc) = tile_rect(i) {
+                            run_act(Act::Tile(i), rc, x);
+                        }
                     }
                     Some(i) if i != g.0 => set_order(moved(order(), g.0, i)),
                     _ => {}
@@ -1935,15 +2011,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             } else if k == Kind::Start {
                 if c == 13 {
-                    // nothing typed in the macOS style: Enter opens the first favourite
-                    let first_fav = if QUERY.with_borrow(|q| q.is_empty()) && fav_on() { favorites().first().copied() } else { None };
-                    if let Some(ai) = first_fav {
-                        run_act(Act::Fav(ai), zeroed(), 0);
-                        return 0;
-                    } else if launch(SEL.get()) {
-                        close();
-                        return 0;
-                    }
+                    run_act(enter_target(), zeroed(), 0);
+                    return 0;
                 } else {
                     let mut changed = false;
                     QUERY.with_borrow_mut(|q| {
@@ -2270,5 +2339,19 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+
+    #[test]
+    fn visible_order_hides_missing_radios_and_preserves_saved_order() {
+        let base = parse_order("");
+        let none = TileCaps { wifi: false, bluetooth: false, airplane: false, hotspot: false };
+        let vis = visible_order(base, none);
+        assert_eq!(vis, vec![3, 4, 5, 7, 8]);
+        assert_eq!(tile_rows_for(vis.len()), 2);
+        // Reordering visible tiles preserves hidden IDs so plugging in a USB adapter restores them.
+        let reordered = moved(base, 8, 3);
+        assert_eq!(visible_order(reordered, none), vec![8, 3, 4, 5, 7]);
+        assert_eq!(visible_order(reordered, TileCaps { wifi: true, bluetooth: false, airplane: true, hotspot: true }), vec![0, 2, 8, 3, 4, 5, 6, 7]);
+        assert_eq!(tile_rows_for(9), 3);
     }
 }

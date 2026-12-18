@@ -196,7 +196,8 @@ pub(super) unsafe fn app_menu_of(hw: HWND, ai: usize, x: i32, y: i32) {
         DestroyMenu(m);
         return;
     }
-    let file = !path.starts_with("shell:"); // Store apps have no file to run elevated or to show in a folder
+    let file = !path.starts_with("shell:");
+    let admin = admin::Launcher::for_app(&lnk, &path);
     let pin_label = if start_pinned(&path) { t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除", es: "Quitar de Inicio", de: "Aus Start entfernen", fr: "Retirer de Démarrer", tr: "Başlat'tan kaldır", tw: "從開始功能表移除") } else { t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单", es: "Agregar a Inicio", de: "Zu Start hinzufügen", fr: "Ajouter à Démarrer", tr: "Başlat'a ekle", tw: "新增至開始功能表", ko: "시작 메뉴에 추가") };
     let menu = [
         (1, t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开", es: "Abrir", de: "Öffnen", fr: "Ouvrir", tr: "Aç", tw: "開啟", ko: "열기")),
@@ -205,8 +206,9 @@ pub(super) unsafe fn app_menu_of(hw: HWND, ai: usize, x: i32, y: i32) {
         (4, pin_label),
     ];
     for (id, label) in menu {
-        if file || id == 1 || id == 4 {
-            AppendMenuW(m, MF_STRING, id, wide(label).as_ptr());
+        if file || id != 3 {
+            let flags = if id == 2 && admin.is_none() { MF_GRAYED } else { MF_STRING };
+            AppendMenuW(m, flags, id, wide(label).as_ptr());
         }
     }
     let mut pt = POINT { x, y };
@@ -219,7 +221,8 @@ pub(super) unsafe fn app_menu_of(hw: HWND, ai: usize, x: i32, y: i32) {
             return;
         }
         2 => {
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), lnk.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            if let Some(admin) = admin { admin.launch(); }
+            return;
         }
         3 => {
             let p = String::from_utf16_lossy(&lnk[..lnk.len().saturating_sub(1)]);

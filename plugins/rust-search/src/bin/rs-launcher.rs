@@ -520,7 +520,8 @@ fn store_catalog() -> Option<Vec<(winrust_common::mods::Entry, bool)>> {
         }
     };
     let checked = CHECKED.lock().unwrap().clone().unwrap_or_default();
-    Some(list.into_iter().map(|e| { let ok = checked.contains_key(&e.file); (e, ok) }).collect())
+    let local = mods::local(&list); // mods put in the folder by hand: listed too, so they do not look uninstalled (#808)
+    Some(list.into_iter().map(|e| { let ok = checked.contains_key(&e.file); (e, ok) }).chain(local.into_iter().map(|e| (e, false))).collect())
 }
 
 // A mod file downloaded by a worker thread: lParam = Box<(file name, checked mark of its row, text or None)>.

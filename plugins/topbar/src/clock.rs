@@ -3,7 +3,11 @@
 
 use super::*;
 
+const ADVANCED: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+const SECONDS: &str = "ShowSecondsInSystemClock";
+
 thread_local! {
+    pub(super) static SHOW_SECONDS: Cell<bool> = Cell::new(winrust_common::reg::get_dword(ADVANCED, SECONDS) == Some(1));
     pub(super) static DISCORD: RefCell<Vec<(HWND, u32)>> = const { RefCell::new(Vec::new()) }; // Discord windows with unread messages and how many
     pub(super) static CLOCK_CFG: Cell<(u64, (Option<i32>, Option<bool>))> = const { Cell::new((u64::MAX, (None, None))) };
 }
@@ -11,20 +15,35 @@ thread_local! {
 pub(super) unsafe fn clock_texts() -> (String, String) {
     let (off, h24) = clock_prefs();
     let t = display_now();
-    let (time, date) = clock_texts_for(&t, 0x0400, h24.unwrap_or(off.is_some()), mac() && i18n::style::glass_cfg().seconds);
-    (time, date)
+    let seconds = if mac() { i18n::style::glass_cfg().seconds } else { SHOW_SECONDS.get() };
+    clock_texts_for(&t, 0x0400, h24.unwrap_or(off.is_some()), seconds)
 }
 
-/// The time and the date as `locale` (an LCID) formats them: short time without seconds, short date.
+pub(super) fn toggle_seconds() {
+    let show = !SHOW_SECONDS.get();
+    if winrust_common::reg::set_dword(ADVANCED, SECONDS, u32::from(show)) {
+        SHOW_SECONDS.set(show);
+        unsafe { repaint_if_changed(BAR.load(Relaxed) as HWND, true) };
+    }
+}
+
+/// The time and the date as `locale` (an LCID) formats them.
 #[cfg(test)]
-pub(super) unsafe fn clock_texts_of(locale: u32) -> (String, String) {
+pub(super) unsafe fn clock_texts_of(locale: u32, seconds: bool) -> (String, String) {
     let mut t: SYSTEMTIME = zeroed();
     GetLocalTime(&mut t);
-    clock_texts_for(&t, locale, false, false)
+    clock_texts_for(&t, locale, false, seconds)
 }
 
+// Painting and measuring the bars use the same date on every tick, even with seconds on.
+thread_local! {
+    static CLOCK_DATE: RefCell<Option<((u32, u16, u16, u16), String)>> = const { RefCell::new(None) };
+}
+
+pub(super) fn clear_clock_date() { CLOCK_DATE.with_borrow_mut(|last| *last = None); }
+
 /// Time and date of a SYSTEMTIME; `h24` formats the time as HH:mm, whatever the locale's short time looks like.
-/// `secs` adds the seconds (the macOS style's setting).
+/// `secs` adds the seconds for either bar style.
 pub(super) unsafe fn clock_texts_for(t: &SYSTEMTIME, locale: u32, h24: bool, secs: bool) -> (String, String) {
     let time = if h24 {
         if secs { format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond) } else { format!("{:02}:{:02}", t.wHour, t.wMinute) }
@@ -33,9 +52,45 @@ pub(super) unsafe fn clock_texts_for(t: &SYSTEMTIME, locale: u32, h24: bool, sec
         let n = GetTimeFormatW(locale, if secs { 0 } else { 2 }, t, null(), a.as_mut_ptr(), 40).max(1) as usize - 1; // TIME_NOSECONDS
         String::from_utf16_lossy(&a[..n])
     };
-    let mut b = [0u16; 40];
-    let m = GetDateFormatW(locale, 1, t, null(), b.as_mut_ptr(), 40).max(1) as usize - 1; // DATE_SHORTDATE
-    (time, String::from_utf16_lossy(&b[..m]))
+    let date = CLOCK_DATE.with_borrow_mut(|last| {
+        let key = (locale, t.wYear, t.wMonth, t.wDay);
+        if let Some((_, text)) = last.as_ref().filter(|(day, _)| *day == key) {
+            return text.clone();
+        }
+        let mut b = [0u16; 40];
+        let m = GetDateFormatW(locale, 1, t, null(), b.as_mut_ptr(), 40); // DATE_SHORTDATE
+        if m <= 1 { return String::new(); }
+        let text = String::from_utf16_lossy(&b[..m as usize - 1]);
+        *last = Some((key, text.clone()));
+        text
+    });
+    (time, date)
+}
+
+#[test]
+fn clock_date_follows_the_displayed_day_and_locale() {
+    let mut t: SYSTEMTIME = unsafe { zeroed() };
+    (t.wYear, t.wMonth, t.wDay) = (2026, 12, 31);
+    let before = unsafe { clock_texts_for(&t, 0x0409, true, true) };
+    (t.wYear, t.wMonth, t.wDay) = (2027, 1, 1);
+    let after = unsafe { clock_texts_for(&t, 0x0409, true, true) };
+    assert_ne!(before.1, after.1);
+    let localized = unsafe { clock_texts_for(&t, 0x0411, false, false) };
+    clear_clock_date();
+    assert!(CLOCK_DATE.with_borrow(Option::is_none));
+    assert_eq!(localized, unsafe { clock_texts_for(&t, 0x0411, false, false) });
+}
+
+#[test]
+fn seconds_change_time_without_changing_date() {
+    let mut t: SYSTEMTIME = unsafe { zeroed() };
+    (t.wYear, t.wMonth, t.wDay) = (2026, 1, 2);
+    (t.wHour, t.wMinute, t.wSecond) = (9, 8, 7);
+    let short = unsafe { clock_texts_for(&t, 0x0409, true, false) };
+    let long = unsafe { clock_texts_for(&t, 0x0409, true, true) };
+    assert_eq!(short.0, "09:08");
+    assert_eq!(long.0, "09:08:07");
+    assert_eq!(short.1, long.1);
 }
 
 /// %ProgramData%\WinRust\clock-offset.txt: hours from UTC to show instead of the system time zone ("8" = Beijing

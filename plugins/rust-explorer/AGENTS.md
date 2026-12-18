@@ -5,6 +5,7 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 | File under `src/` | What |
 |---|---|
 | `actions.rs` | open, new, rename, paste, properties and ZIP handling. |
+| `appchooser.rs` | the "Choose an app" window of "Open with…" (#667): search field, every app that can open the file (Windows' handlers + Start menu programs), "Browse…" last. |
 | `clipcue.rs` | the cue on files waiting on the clipboard (#681): cut = dimmed icon, copy = outline. |
 | `desk_alpha.rs` | Unified Windows 11-style desktop compositor for rust-explorer --desktop. Replaces LWA_COLORKEY with 32-bit pre |
 | `desk_icons.rs` | High-DPI desktop shell icon extraction (SHIL_LARGE / EXTRALARGE / JUMBO with GDI+ bicubic scaling) and translu |
@@ -18,6 +19,7 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 | `menu.rs` | WinRust menu drawing on top of native, keyboard-accessible popup menus. Desktop item menus reuse it without re |
 | `menus.rs` | the context menus and "open terminal here". |
 | `navigate.rs` | going to folders, the address bar, tabs and drive names. |
+| `openwith.rs` | "Open with…" (#667): Windows' picker when Explorer is the shell, else our own list of the file type's programs (IAssocHandler) and "Choose another app…". |
 | `pins.rs` | Rust Explorer's ordered Quick access list, independent of the Windows Shell's pins. / Compare paths that have |
 | `places.rs` | wallpaper, the saved window place and where the desktop icons may go. |
 | `power.rs` | The shut-down box behind Alt+F4 on the desktop (#189). Explorer shows one there, so our desktop shows its own: |
@@ -26,4 +28,5 @@ The file manager, Recycle Bin and desktop. `main.rs` holds types, shared state, 
 | `shellwin.rs` | Makes the file manager findable as a shell window, so `SHOpenFolderAndSelectItems` ("Show in folder" in browse |
 | `startup.rs` | the command line and handing a folder to an open window. |
 | `ui.rs` | the look of the window: tabs, toolbar, address pill, status line, the themed file list |
+| `undo.rs` | Ctrl+Z: the undo stack for file operations made through this window (rename, new folder / file, recycle, paste). |
 | `zipx.rs` | Our own ZIP: CRC-32, inflate, deflate (LZ77 + dynamic Huffman) and the container with ZIP64. No crates. shortc |

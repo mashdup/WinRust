@@ -1,8 +1,8 @@
 // rust-explorer [path] [--new-window] — file manager window (Explorer replacement).
 // Virtual list (LVS_OWNERDATA, only visible rows are asked for text/icon), system icons, tabs,
 // IFileOperation (recycle bin / undo / elevation prompts), real shell context menu with submenus, OLE drag and drop.
-// Keys: Enter open, Backspace up, F2 rename, Del recycle, Ctrl+C/X/V copy/cut/paste, Ctrl+N new folder,
-// Ctrl+T new tab, Ctrl+W close tab/window, Ctrl+Tab switch tabs, Ctrl+M thumbnails, Ctrl+L/F4 address bar,
+// Keys: Enter open, Backspace up, F2 rename, Del / Ctrl+D recycle, Ctrl+Z undo, Ctrl+C/X/V copy/cut/paste,
+// Ctrl+N new folder, Ctrl+T new tab, Ctrl+W close tab/window, Ctrl+Tab switch tabs, Ctrl+M thumbnails, Ctrl+L/F4 address bar,
 // Ctrl+F or "? terms" in the bar = instant search through the rs service, right click / Menu key = shell context menu.
 // Look: topbar's palette, painted tabs / toolbar / address pill and status line (src/ui.rs), dark title bar and list.
 // Clipboard is the system one (Ctrl+C/X/V interoperate with Explorer). Also: Alt+Left/Right back/forward, Alt+Up up,
@@ -43,7 +43,10 @@ mod places;
 mod desktop;
 mod listing;
 mod actions;
+mod undo; // Ctrl+Z: the undo stack for file operations made through this window
 mod menus;
+mod openwith; // "Open with…": Windows' picker, else our own list of the file type's programs (#667)
+mod appchooser; // the "Choose an app" window of "Open with…": every app that can open the file, a search field, "Browse…" last
 mod startup;
 mod navigate;
 mod finding;
@@ -53,6 +56,7 @@ use places::*;
 use desktop::*;
 use listing::*;
 use actions::*;
+use undo::*;
 use menus::*;
 use startup::*;
 pub(crate) use navigate::*;
@@ -123,7 +127,7 @@ const WM_SELECT: u32 = WM_APP + 8; // wp = Box<String>: the row to select once t
 const WM_TAB: u32 = WM_APP + 10; // wp = Box<String>: "folder\0file to select" from another rust-explorer that gave way to this window
 const WM_RETRY: u32 = WM_APP + 11; // a rename refused for bad characters: explain and reopen its editor (#683)
 const TAB_MAGIC: usize = 0x5258_5441; // WM_COPYDATA's dwData for it
-const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<Option<String>> (the error, if any)
+const WM_JOB: u32 = WM_APP + 5; // jobs.rs worker finished: wp = Box<jobs::JobDone> (the error and optional undo record)
 const WM_LABEL_FULL: u32 = WM_APP + 40; // rename box in the thumbnail view: lp = Box<(Vec<u16>, usize)> whole name + stem length
 
 fn row(name: String, m: Option<&fs::Metadata>) -> Row {
@@ -155,6 +159,7 @@ const MENU_DELETE: u32 = 0x9015;
 const MENU_PROPERTIES: u32 = 0x9016;
 const MENU_MORE: u32 = 0x9017;
 const MENU_WALLPAPER: u32 = 0x9018;
+const MENU_LOCATION: u32 = 0x9019;
 
 
 #[cfg(test)]
@@ -247,11 +252,73 @@ mod wall {
 
 /// Shell integration through COM (windows crate): file operations, context menu, drag and drop.
 mod sh {
-    use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::PathBuf};
+    use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::{Path, PathBuf}};
     use windows::{core::*, Win32::{Foundation::*, System::{Com::*, DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW}, Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock}, Ole::*, SystemServices::MODIFIERKEYS_FLAGS}, UI::{Shell::{Common::ITEMIDLIST, *}, WindowsAndMessaging::*}}};
 
     #[derive(Clone, Copy)]
     pub enum Op { Copy, Move, Delete, Erase } // Delete: into the bin. Erase: for good, the shell asks first
+
+    /// The three outcomes a Shell file operation can have. Cancelling one of its confirmation boxes can still
+    /// return S_OK from PerformOperations; GetAnyOperationsAborted is the authoritative cancellation flag.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Outcome { Done, Cancelled, Failed(String) }
+
+    unsafe fn finish(fo: &IFileOperation, r: Result<()>) -> Outcome {
+        match r {
+            Err(e) => Outcome::Failed(e.message()),
+            Ok(()) => match unsafe { fo.GetAnyOperationsAborted() } {
+                Ok(aborted) if aborted.as_bool() => Outcome::Cancelled,
+                Ok(_) => Outcome::Done,
+                Err(e) => Outcome::Failed(e.message()),
+            },
+        }
+    }
+
+    unsafe fn perform(fo: IFileOperation) -> Outcome {
+        let r = unsafe { fo.PerformOperations() };
+        unsafe { finish(&fo, r) }
+    }
+
+    pub struct DeleteResult {
+        pub outcome: Outcome,
+        pub new_paths: Vec<PathBuf>,
+        pub deleted: Vec<PathBuf>,
+    }
+
+    #[implement(IFileOperationProgressSink)]
+    struct DeleteSink {
+        new_items: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+        deleted: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
+    }
+
+    impl IFileOperationProgressSink_Impl for DeleteSink_Impl {
+        fn StartOperations(&self) -> Result<()> { Ok(()) }
+        fn FinishOperations(&self, _: HRESULT) -> Result<()> { Ok(()) }
+        fn PreRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+        fn PostRenameItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+        fn PreMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+        fn PostMoveItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+        fn PreCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+        fn PostCopyItem(&self, _: u32, _: Ref<IShellItem>, _: Ref<IShellItem>, _: &PCWSTR, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+        fn PreDeleteItem(&self, _: u32, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+        fn PostDeleteItem(&self, _: u32, psiitem: Ref<IShellItem>, hrdelete: HRESULT, psinewlycreated: Ref<IShellItem>) -> Result<()> {
+            if hrdelete.is_ok() {
+                if let Ok(it) = psiitem.ok() {
+                    if let Some(p) = unsafe { name_of(it, SIGDN_DESKTOPABSOLUTEPARSING) } { self.deleted.lock().unwrap().push(PathBuf::from(p)); }
+                }
+                if let Ok(it) = psinewlycreated.ok() {
+                    if let Some(p) = unsafe { name_of(it, SIGDN_DESKTOPABSOLUTEPARSING) } { self.new_items.lock().unwrap().push(PathBuf::from(p)); }
+                }
+            }
+            Ok(())
+        }
+        fn PreNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR) -> Result<()> { Ok(()) }
+        fn PostNewItem(&self, _: u32, _: Ref<IShellItem>, _: &PCWSTR, _: &PCWSTR, _: u32, _: HRESULT, _: Ref<IShellItem>) -> Result<()> { Ok(()) }
+        fn UpdateProgress(&self, _: u32, _: u32) -> Result<()> { Ok(()) }
+        fn ResetTimer(&self) -> Result<()> { Ok(()) }
+        fn PauseTimer(&self) -> Result<()> { Ok(()) }
+        fn ResumeTimer(&self) -> Result<()> { Ok(()) }
+    }
 
     /// [user Desktop, public Desktop] (the user one may be redirected, e.g. to OneDrive).
     pub fn desktop_dirs() -> Vec<PathBuf> {
@@ -380,24 +447,31 @@ mod sh {
 
     /// Pastes clipboard items without filesystem paths: shell items from portable devices (#160)
     /// and virtual files such as RDP clipboard transfers (`FileGroupDescriptorW` + `FileContents`, #617).
-    pub fn paste_items(h: *mut c_void, to: &PathBuf) -> Result<()> {
+    pub fn paste_items(h: *mut c_void, to: &PathBuf) -> Outcome {
         unsafe {
-            let data = OleGetClipboard()?;
-            paste_data_object(HWND(h), &data, to)
+            let data = match OleGetClipboard() { Ok(d) => d, Err(e) => return Outcome::Failed(e.message()) };
+            match paste_data_object(HWND(h), &data, to) {
+                Ok(true) => Outcome::Done,
+                Ok(false) => Outcome::Cancelled,
+                Err(e) => Outcome::Failed(e.message()),
+            }
         }
     }
 
-    fn paste_data_object(h: HWND, data: &IDataObject, to: &PathBuf) -> Result<()> {
+    /// Ok(true) = done, Ok(false) = cancelled in a Shell prompt.
+    fn paste_data_object(h: HWND, data: &IDataObject, to: &PathBuf) -> Result<bool> {
         unsafe {
             let dest = item(to)?;
             let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
             fo.SetOwnerWindow(h)?;
             fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?; // a taken name is asked about, like Explorer (#433)
             if fo.CopyItems(data, &dest).is_ok() {
-                return fo.PerformOperations();
+                fo.PerformOperations()?;
+                return Ok(!fo.GetAnyOperationsAborted()?.as_bool());
             }
             if has_virtual_files(data) {
-                return drop_onto_folder(h, data, &dest);
+                drop_onto_folder(h, data, &dest)?;
+                return Ok(true);
             }
             Err(DV_E_FORMATETC.into())
         }
@@ -426,37 +500,96 @@ mod sh {
     /// A name that is taken in `to` gets Explorer's own box (replace, skip, decide for each); a copy into the folder it came
     /// from still becomes "name - Copy". Renaming every clash on the quiet doubled folders and left the old file under the
     /// name people open (#433).
-    pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Result<()> {
+    pub fn fileop(h: *mut c_void, op: Op, from: &[PathBuf], to: &PathBuf) -> Outcome {
         unsafe {
-            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            fo.SetOwnerWindow(HWND(h))?;
-            fo.SetOperationFlags(match op {
-                Op::Delete => FOF_ALLOWUNDO,
-                Op::Erase => FILEOPERATION_FLAGS(0), // no undo and no FOF_NOCONFIRMATION: Windows' "delete permanently?" box
-                _ => FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR,
-            })?;
-            let dest = if matches!(op, Op::Delete | Op::Erase) { None } else { Some(item(to)?) };
-            for p in from {
-                let it = item(p)?;
-                match (op, &dest) {
-                    (Op::Copy, Some(d)) => fo.CopyItem(&it, d, PCWSTR::null(), None)?,
-                    (Op::Move, Some(d)) => fo.MoveItem(&it, d, PCWSTR::null(), None)?,
-                    _ => fo.DeleteItem(&it, None)?,
+            let run = || -> Result<IFileOperation> {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                fo.SetOwnerWindow(HWND(h))?;
+                fo.SetOperationFlags(match op {
+                    Op::Delete => FOF_ALLOWUNDO,
+                    Op::Erase => FILEOPERATION_FLAGS(0), // no undo and no FOF_NOCONFIRMATION: Windows' "delete permanently?" box
+                    _ => FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR,
+                })?;
+                let dest = if matches!(op, Op::Delete | Op::Erase) { None } else { Some(item(to)?) };
+                for p in from {
+                    let it = item(p)?;
+                    match (op, &dest) {
+                        (Op::Copy, Some(d)) => fo.CopyItem(&it, d, PCWSTR::null(), None)?,
+                        (Op::Move, Some(d)) => fo.MoveItem(&it, d, PCWSTR::null(), None)?,
+                        _ => fo.DeleteItem(&it, None)?,
+                    }
                 }
+                Ok(fo)
+            };
+            match run() {
+                Ok(fo) => perform(fo),
+                Err(e) => Outcome::Failed(e.message()),
             }
-            fo.PerformOperations()
+        }
+    }
+
+    /// Moves one item to an exact destination path through the shell. Using the destination's name directly avoids
+    /// a staging move under the source's current name, which may already exist in the destination folder.
+    pub fn move_as(h: *mut c_void, from: &Path, to: &Path) -> Outcome {
+        unsafe {
+            let run = || -> Result<IFileOperation> {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                fo.SetOwnerWindow(HWND(h))?;
+                fo.SetOperationFlags(FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR)?;
+                let dest = item(&to.parent().ok_or_else(Error::empty)?.to_path_buf())?;
+                let name = to.file_name().ok_or_else(Error::empty)?;
+                let name: Vec<u16> = name.encode_wide().chain([0]).collect();
+                fo.MoveItem(&item(&from.to_path_buf())?, &dest, PCWSTR(name.as_ptr()), None)?;
+                Ok(fo)
+            };
+            match run() {
+                Ok(fo) => perform(fo),
+                Err(e) => Outcome::Failed(e.message()),
+            }
+        }
+    }
+
+    /// Delete to the Recycle Bin with a progress sink, so the undo record knows exactly which items succeeded and
+    /// where the shell put them without scanning every drive twice.
+    pub fn delete_recycle(h: *mut c_void, from: &[PathBuf]) -> DeleteResult {
+        let new_items = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deleted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        unsafe {
+            let run = || -> Result<Outcome> {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                fo.SetOwnerWindow(HWND(h))?;
+                fo.SetOperationFlags(FOF_ALLOWUNDO)?;
+                for p in from {
+                    fo.DeleteItem(&item(p)?, None)?;
+                }
+                let sink: IFileOperationProgressSink = DeleteSink { new_items: new_items.clone(), deleted: deleted.clone() }.into();
+                let cookie = fo.Advise(&sink)?;
+                let outcome = perform(fo.clone());
+                let _ = fo.Unadvise(cookie);
+                Ok(outcome)
+            };
+            let outcome = run().unwrap_or_else(|e| Outcome::Failed(e.message()));
+            let new_paths = std::mem::take(&mut *new_items.lock().unwrap());
+            let deleted = std::mem::take(&mut *deleted.lock().unwrap());
+            DeleteResult { outcome, new_paths, deleted }
         }
     }
 
     /// Rename through the shell: a file in use gets its "Try again" box and a taken name is asked about (#385).
     /// Like `fileop`, not while ST is borrowed.
-    pub fn rename(h: *mut c_void, from: &PathBuf, new: &str) -> Result<()> {
+    pub fn rename(h: *mut c_void, from: &PathBuf, new: &str) -> Outcome {
         unsafe {
-            let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
-            fo.SetOwnerWindow(HWND(h))?;
-            fo.SetOperationFlags(FOF_ALLOWUNDO)?;
-            fo.RenameItem(&item(from)?, PCWSTR(wide(&PathBuf::from(new)).as_ptr()), None)?;
-            fo.PerformOperations()
+            let run = || -> Result<IFileOperation> {
+                let fo: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+                fo.SetOwnerWindow(HWND(h))?;
+                fo.SetOperationFlags(FOF_ALLOWUNDO)?;
+                fo.RenameItem(&item(from)?, PCWSTR(wide(&PathBuf::from(new)).as_ptr()), None)?;
+                Ok(fo)
+            };
+            match run() {
+                Ok(fo) => perform(fo),
+                Err(e) => Outcome::Failed(e.message()),
+            }
         }
     }
 
@@ -741,9 +874,29 @@ mod sh {
         });
     }
 
-    pub enum MenuChoice { Dismissed, Shell, Custom(u32) }
+    pub enum MenuChoice { Dismissed, Shell { mutates: bool }, Delete, Rename, Paste, Custom(u32) }
 
-    pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<windows_sys::Win32::Foundation::POINT>) -> Result<MenuChoice> {
+    fn command_verb(cm: &IContextMenu, id: i32) -> Option<String> {
+        unsafe {
+            let mut verb = [0u16; 128];
+            cm.GetCommandString((id - 1) as usize, GCS_VERBW, None, PSTR(verb.as_mut_ptr().cast()), verb.len() as u32).ok()?;
+            let end = verb.iter().position(|&c| c == 0).unwrap_or(verb.len());
+            Some(String::from_utf16_lossy(&verb[..end]).to_ascii_lowercase())
+        }
+    }
+
+    /// Shell verbs that only open, inspect, print or copy data. Unknown extension verbs are treated as possibly
+    /// changing files: clearing undo history is safer than later undoing an operation older than such a change.
+    fn shell_verb_is_read_only(verb: &str) -> bool {
+        matches!(verb,
+            "open" | "openas" | "openwith" | "opennew" | "opencontaining" | "explore" | "find" |
+            "properties" | "copy" | "cut" | "copyaspath" | "print" | "printto" | "preview" | "share" |
+            "pintohome" | "unpinfromhome" | "pintostart" | "unpinfromstart" | "pin" | "unpin" |
+            "link" | "edit" | "play" | "browse" | "select" | "view" | "refresh" | "customize" | "tiles" | "window"
+        )
+    }
+
+    pub fn show(h: *mut c_void, paths: &[PathBuf], extra: &[(u32, &str)], at: Option<windows_sys::Win32::Foundation::POINT>, undoable: bool) -> Result<MenuChoice> {
         unsafe {
             let hwnd = HWND(h);
             let pt = match at {
@@ -780,6 +933,15 @@ mod sh {
                 return Ok(if id == 0 { MenuChoice::Dismissed } else { MenuChoice::Custom(id as u32) });
             }
             if id > 0 {
+                let verb = if undoable { command_verb(&cm, id) } else { None };
+                if undoable {
+                    match verb.as_deref() {
+                        Some("delete") => return Ok(MenuChoice::Delete),
+                        Some("rename") => return Ok(MenuChoice::Rename),
+                        Some("paste") => return Ok(MenuChoice::Paste),
+                        _ => {}
+                    }
+                }
                 // ptInvoke: without it dialogs the shell opens ("Open with" > choose another app) land off screen
                 let ci = CMINVOKECOMMANDINFOEX {
                     cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
@@ -793,8 +955,10 @@ mod sh {
                 let before = top_windows();
                 cm.InvokeCommand(&ci as *const _ as *const CMINVOKECOMMANDINFO)?;
                 keep_on_screen(before);
+                let mutates = undoable && !verb.as_deref().is_some_and(shell_verb_is_read_only);
+                return Ok(MenuChoice::Shell { mutates });
             }
-            Ok(MenuChoice::Shell)
+            Ok(MenuChoice::Dismissed)
         }
     }
 
@@ -1012,7 +1176,7 @@ mod sh {
                 // onto the Recycle Bin icon: into the bin, undoable, like Explorer
                 unsafe { *e = DROPEFFECT_MOVE };
                 self.notify_drop(&o, pt, DROPEFFECT_MOVE);
-                let _ = fileop(self.main as *mut c_void, Op::Delete, &paths, &to);
+                super::undo::delete_to_bin(self.main as *mut c_void, &paths, &to);
                 unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0)); }
                 return Ok(());
             }
@@ -1033,7 +1197,7 @@ mod sh {
             let eff = if copy { DROPEFFECT_COPY } else { DROPEFFECT_MOVE };
             unsafe { *e = eff };
             self.notify_drop(&o, pt, eff);
-            let _ = fileop(self.main as *mut c_void, if copy { Op::Copy } else { Op::Move }, &paths, &to);
+            super::undo::shell_paste(self.main as *mut c_void, !copy, &paths, &to);
             unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), super::WM_APP, WPARAM(0), LPARAM(0)); }
             Ok(())
         }
@@ -1102,7 +1266,7 @@ mod sh {
             let paths: Vec<PathBuf> = to_do(paths, &to, copy).into_iter().filter(|p| !to.starts_with(p)).collect();
             if paths.is_empty() { return Ok(()); }
             unsafe { *e = if copy { DROPEFFECT_COPY } else { DROPEFFECT_MOVE } };
-            let _ = fileop(self.main as *mut c_void, if copy { Op::Copy } else { Op::Move }, &paths, &to);
+            super::undo::shell_paste(self.main as *mut c_void, !copy, &paths, &to);
             unsafe { let _ = PostMessageW(Some(HWND(self.main as *mut c_void)), WM_APP, WPARAM(0), LPARAM(0)); }
             Ok(())
         }
@@ -1323,16 +1487,31 @@ mod desk {
         (-vx + desk_sides().0, -vy + desk_top())
     }
 
+    /// How far right of its cell an icon-view item's position lies: the list view puts the item's icon, not its cell, where
+    /// it is told, and centres the cell on the icon. Without this the cells of the primary's first column start left of
+    /// the monitor, and the tile and the label are drawn on the monitor next to it.
+    pub(super) fn cell_inset(cell_w: i32, icon_w: i32) -> i32 { ((cell_w - icon_w) / 2).max(0) }
+
+    fn inset(list: HWND) -> i32 {
+        let cell_w = (put(list, LVM_GETITEMSPACING, 0, 0) as u32 & 0xFFFF) as i32;
+        let il = put(list, LVM_GETIMAGELIST, LVSIL_NORMAL as usize, 0);
+        let (mut iw, mut ih) = (0, 0);
+        // no image list yet: the list view sizes its icons like the system does
+        if il == 0 || unsafe { ImageList_GetIconSize(il as _, &mut iw, &mut ih) } == 0 { iw = unsafe { GetSystemMetrics(SM_CXICON) }; }
+        cell_inset(cell_w, iw)
+    }
+
+    /// The cell an item is on, relative to the primary monitor's icon area.
     fn pos(list: HWND, i: usize) -> (i32, i32) {
         let mut p = POINT { x: 0, y: 0 };
         put(list, LVM_GETITEMPOSITION, i, &mut p as *mut _ as isize);
         let o = origin();
-        (p.x - o.0, p.y - o.1)
+        (p.x - o.0 - inset(list), p.y - o.1)
     }
 
     fn set_pos(list: HWND, i: usize, (x, y): (i32, i32)) {
         let o = origin();
-        let p = POINT { x: x + o.0, y: y + o.1 };
+        let p = POINT { x: x + o.0 + inset(list), y: y + o.1 };
         put(list, LVM_SETITEMPOSITION32, i, &p as *const _ as isize);
     }
 
@@ -1497,9 +1676,9 @@ mod desk {
         if tgt >= 0 && !sel.contains(&(tgt as usize)) {
             let target = ST.with_borrow(|st| st.rows.get(tgt as usize).filter(|r| r.dir || r.name == BIN).map(|r| st.dir.join(&r.name)));
             if let Some(t) = target.filter(|_| !paths.is_empty()) {
-                let op = if is_bin(&t) { sh::Op::Delete } else { sh::Op::Move }; // onto the Recycle Bin icon: into the bin
-                let _ = sh::fileop(h as _, op, &paths, &t);
                 let _ = dir;
+                if is_bin(&t) { delete_to_bin(h, &paths, &t); } // onto the Recycle Bin icon: into the bin
+                else { move_to(h, &paths, &t); }
                 unsafe { PostMessageW(h, WM_APP, 0, 0) }; // reload: the moved icons are gone from here
                 return true;
             }
@@ -1616,7 +1795,7 @@ mod desk {
         if row < 0 {
             bg_menu(h, Some(at));
         } else if ST.with_borrow(|st| st.rows.get(row as usize).is_some_and(|r| r.name == BIN)) {
-            let _ = sh::show(h, &[BIN.into()], &[], Some(at));
+            let _ = sh::show(h, &[BIN.into()], &[], Some(at), false);
         } else {
             if put(list, LVM_GETITEMSTATE, row as usize, LVIS_SELECTED as isize) == 0 {
                 let mut item = LVITEMW { stateMask: LVIS_SELECTED | LVIS_FOCUSED, ..Default::default() };
@@ -1667,6 +1846,19 @@ mod desk {
             for want in [(0, 0), (0, 1), (1, 0), (1, 1), (-2, 0)] {
                 assert_eq!(g.free(&taken, None), want); // the primary fills first
                 taken.insert(want);
+            }
+        }
+
+        #[test]
+        fn first_column_tiles_stay_on_the_primary() {
+            // a monitor left of the primary: the primary's icon area starts at list x 1920, and nothing clips at that edge
+            let left = 1920;
+            for (icon, cell) in [(32, 76), (40, 76), (48, 78), (64, 92), (72, 117), (96, 156)] {
+                // the list view puts the icon where it is told and centres the tile on it
+                let cx = left + super::cell_inset(cell, icon) + icon / 2;
+                let (tile, ..) = crate::desk_alpha::compute_tile_rect(cx, 100, icon, cell, 98, 20, 6, 5, 6, 10_000, 10_000);
+                assert!(tile.left >= left, "{icon}px icon in a {cell}px cell: tile starts at {}, left of {left}", tile.left);
+                assert!(tile.right <= left + cell, "{icon}px icon in a {cell}px cell: tile ends past its cell");
             }
         }
     }
@@ -1779,7 +1971,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     load(h, dir);
                     if let Some(n) = name { select_row(&n); }
                     if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
-                    SetForegroundWindow(h);
+                    winrust_common::fg::force(h); // a plain SetForegroundWindow is refused when the asking app is not in front (#272)
                 }
                 0
             }
@@ -1811,10 +2003,12 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             WM_SELECT => { select_row(&Box::from_raw(wp as *mut String)); 0 }
             shellwin::WM_SHELL_SELECT => { shell_select(h as isize, *Box::from_raw(lp as *mut PathBuf)); 0 }
             WM_JOB => {
-                let err = *Box::from_raw(wp as *mut Option<String>);
+                let done = *Box::from_raw(wp as *mut jobs::JobDone);
+                if done.invalidate_undo { record_unsupported(); }
+                else if let Some(undo) = done.undo { record(undo); }
                 reload(h);
                 ui::status_dirty(h);
-                if let Some(e) = err { MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING); }
+                if let Some(e) = done.err { MessageBoxW(h, w(&e).as_ptr(), w("WinRust Explorer").as_ptr(), MB_ICONWARNING); }
                 0
             }
             WM_NAV => {
@@ -1921,7 +2115,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // Alt+F4 on the desktop or its icon list (Windows passes it up to us) ends up here. Like Explorer's desktop it
             // offers to shut down; DefWindowProcW would destroy the desktop, wallpaper and icons included (#189)
             WM_CLOSE if desk() => { power::ask(); 0 }
-            WM_DESTROY => { if !desk() { save_place(h); } windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h); shellwin::revoke(); PostQuitMessage(0); 0 }
+            WM_DESTROY => { GEN.fetch_add(1, Relaxed); if !desk() { save_place(h); } windows_sys::Win32::System::DataExchange::RemoveClipboardFormatListener(h); shellwin::revoke(); PostQuitMessage(0); 0 }
             _ => DefWindowProcW(h, m, wp, lp),
         }
     }
@@ -1939,6 +2133,17 @@ fn namespace_target() -> Option<String> {
 /// `--bin`, or the Recycle Bin's own address (`::{645FF040-...}`, `shell:RecycleBinFolder`) from Start, search or a shortcut.
 fn bin_wanted() -> bool {
     env::args().any(|a| a == "--bin") || namespace_target().is_some_and(|t| { let l = t.to_lowercase(); l.contains("645ff040-5081-101b-9f08-00aa002f954e") || l.ends_with("recyclebinfolder") })
+}
+
+fn focus_is_text_input(root: HWND) -> bool {
+    unsafe {
+        let focus = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+        if focus.is_null() || (focus != root && IsChild(root, focus) == 0) { return false; }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(focus, class.as_mut_ptr(), class.len() as i32).max(0) as usize;
+        let cls = String::from_utf16_lossy(&class[..n.min(class.len())]).to_ascii_lowercase();
+        cls == "edit" || cls.starts_with("richedit") || cls == "scintilla"
+    }
 }
 
 fn main() {
@@ -1965,8 +2170,17 @@ fn main() {
         }
         return;
     }
+    let desktop = env::args().nth(1).as_deref() == Some("--desktop");
+    let _desktop_guard = if desktop {
+        match claim_desktop_instance() {
+            Some(g) => Some(g),
+            None => return,
+        }
+    } else {
+        None
+    };
     let new_window = env::args().skip(1).any(|arg| arg == "--new-window");
-    if !bin && !new_window && env::args().nth(1).as_deref() != Some("--desktop") && single_marker().exists() && give_to_open_window() { return; }
+    if !bin && !new_window && !desktop && single_marker().exists() && give_to_open_window() { return; }
     sh::init();
     unsafe {
         // DPI awareness is declared in the manifest. The screen DPI is just the startup default.
@@ -1977,7 +2191,6 @@ fn main() {
         if bin { sh::init(); return recycle::run(); } // OLE: for dragging out
         let inst = GetModuleHandleW(ptr::null());
         let cls = w("RustExplorer");
-        let desktop = env::args().nth(1).as_deref() == Some("--desktop");
         if desktop {
             // a Progman window of ours up before Explorer's kept a sign-in Explorer from becoming the shell (no Settings, no Win+I)
             winrust_common::settings::wait_for_explorer(std::time::Duration::from_secs(45));
@@ -2020,6 +2233,8 @@ fn main() {
                 }
                 None => { ShowWindow(win, SW_SHOWNORMAL); }
             }
+            // a folder opened from another app came up behind the window in front: Windows refused it the foreground (#272)
+            if IsIconic(win) == 0 && GetForegroundWindow() != win { winrust_common::fg::force(win); }
             win
         };
         let mut msg = std::mem::zeroed();
@@ -2038,6 +2253,17 @@ fn main() {
             if msg.message == WM_MOUSEWHEEL && msg.wParam & 0x0008 != 0 && msg.hwnd == ST.with_borrow(|st| st.list) { // 8 = MK_CONTROL
                 zoom(GetAncestor(msg.hwnd, GA_ROOT), (msg.wParam >> 16) as u16 as i16 as i32);
                 continue;
+            }
+            if msg.message == WM_KEYDOWN && msg.wParam == b'Z' as usize
+                && GetKeyState(VK_CONTROL as i32) < 0
+                && [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().all(|vk| GetKeyState(vk as i32) >= 0)
+            {
+                let root = GetAncestor(msg.hwnd, GA_ROOT);
+                let target = if !browser.is_null() { browser } else if desk() { FindWindowW(w("Progman").as_ptr(), w("rs-desktop").as_ptr()) } else { ptr::null_mut() };
+                if !target.is_null() && root == target && IsWindowEnabled(target) != 0 && !focus_is_text_input(target) {
+                    if msg.lParam & (1 << 30) == 0 { undo_last(target); } // first key-down only; edit boxes keep native text undo
+                    continue;
+                }
             }
             if desk() && desk::context_key(&msg) { continue; }
             // Shift+F10 arrives as WM_SYSKEYDOWN, which the list never reports as LVN_KEYDOWN: open the same menu as VK_APPS.

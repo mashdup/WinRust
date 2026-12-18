@@ -252,20 +252,38 @@ fn matches(d: &Data, p: &Proc, q: &str) -> bool {
         || p.title.as_deref().is_some_and(|t| t.to_lowercase().contains(q))
 }
 
+fn is_webview(p: &Proc) -> bool {
+    p.name.eq_ignore_ascii_case("msedgewebview2.exe")
+}
+
+/// WebView2 processes are counted with the app that embeds them, not in one "msedgewebview2" pile: the parent chain
+/// up to the first other program. Without a living parent the process stays on its own.
+fn host_of<'a>(by_pid: &HashMap<u32, &'a Proc>, mut p: &'a Proc) -> &'a Proc {
+    // shortcut: a reused parent PID is believed; compare start times if a wrong group is ever seen
+    for _ in 0..8 {
+        match by_pid.get(&p.ppid) {
+            Some(&parent) if is_webview(p) => p = parent,
+            _ => break,
+        }
+    }
+    p
+}
+
 pub fn build_rows(d: &Data, c: &BuildCtx) -> Vec<Row> {
     let q = c.search.trim().to_lowercase();
     let mut rows: Vec<Row> = match c.page {
         Page::Processes => {
             let mut groups: HashMap<String, Vec<&Proc>> = HashMap::new();
+            let by_pid: HashMap<u32, &Proc> = d.procs.iter().map(|p| (p.pid, p)).collect();
             for p in &d.procs {
-                groups.entry(group_key(&p.name)).or_default().push(p);
+                groups.entry(group_key(&host_of(&by_pid, p).name)).or_default().push(p);
             }
             let mut out: Vec<(Row, Vec<Row>)> = vec![];
             for (key, mut members) in groups {
                 if !q.is_empty() && !members.iter().any(|p| matches(d, p, &q) || suspect::label(p.reasons.iter().map(|r| r.sev).max().unwrap_or(0)).to_lowercase().contains(&q)) {
                     continue;
                 }
-                members.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+                members.sort_by(|a, b| is_webview(a).cmp(&is_webview(b)).then(b.cpu.total_cmp(&a.cpu))); // the app names the group
                 let multi = members.len() > 1;
                 let base = if members[0].name.eq_ignore_ascii_case("svchost.exe") { t!("Узел службы", "Service host", ja: "サービス ホスト", pt: "Host de serviço", zh: "服务主机", es: "Host de servicio", de: "Dienst-Host", fr: "Hôte de service", tr: "Hizmet ana bilgisayarı", tw: "服務主機").to_string() } else { friendly(d, members[0]) };
                 let name = if multi { format!("{base} ({})", members.len()) } else if members[0].name.eq_ignore_ascii_case("svchost.exe") { child_name(d, members[0]) } else { members[0].title.clone().filter(|_| false).unwrap_or(base) };
@@ -464,6 +482,32 @@ fn sort_pairs(v: &mut [(Row, Vec<Row>)], sort: (usize, bool)) {
     }
 }
 
+/// Keeps the rows in the order the user is looking at (and pointing at / selecting) while the numbers keep
+/// refreshing, so the list does not jump under the cursor every tick. Rows that appeared meanwhile go right
+/// after their group head (keys are `group#pid`) or, for brand-new groups, at the end.
+pub fn keep_order(rows: Vec<Row>, order: &[String]) -> Vec<Row> {
+    let pos: HashMap<&str, usize> = order.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+    let tail = (order.len() * 2) as f64 + 2.0;
+    let mut ranked: Vec<(f64, usize, Row)> = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let rank = if let Some(&p) = pos.get(r.key.as_str()) {
+                p as f64 * 2.0
+            } else if let Some((parent, _)) = r.key.split_once('#')
+                && let Some(&p) = pos.get(parent)
+            {
+                p as f64 * 2.0 + 1.0
+            } else {
+                tail
+            };
+            (rank, i, r)
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    ranked.into_iter().map(|(_, _, r)| r).collect()
+}
+
 /// Путь к исполняемому файлу из команды автозагрузки (в кавычках или до первого пробела после «.exe»).
 pub fn exe_from_command(cmd: &str) -> Option<String> {
     let c = cmd.trim();
@@ -480,6 +524,20 @@ pub fn exe_from_command(cmd: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn webview_processes_belong_to_their_app() {
+        let proc = |pid, ppid, name: &str| super::Proc {
+            pid, ppid, name: name.into(), exe: None, cpu: 0.0, avg: 0.0,
+            mem: 0, commit: 0, disk: 0.0, net: 0.0, gpu: 0.0,
+            reasons: vec![], title: None, user: String::new(),
+        };
+        let wv = "msedgewebview2.exe";
+        let procs = [proc(1, 0, "app.exe"), proc(2, 1, wv), proc(3, 2, wv), proc(4, 99, wv), proc(5, 1, "child.exe")];
+        let by_pid = procs.iter().map(|p| (p.pid, p)).collect();
+        let host = |i: usize| super::host_of(&by_pid, &procs[i]).pid;
+        assert_eq!((host(2), host(3), host(4)), (1, 4, 5));
+    }
+
     use super::*;
 
     #[test]
@@ -606,6 +664,22 @@ mod tests {
         exp.insert(mine.key.clone());
         let rows2 = build_rows(&d, &BuildCtx { page: Page::Users, search: "", expanded: &exp, sort: default_sort(Page::Users) });
         assert!(rows2.iter().filter(|r| r.depth == 1).count() == mine.pids.len());
+    }
+
+    fn r(key: &str, depth: u8) -> Row {
+        Row { key: key.into(), depth, ..Default::default() }
+    }
+
+    #[test]
+    fn keep_order_stabilises_rows_while_the_list_refreshes() {
+        let old: Vec<String> = ["b", "a", "c"].iter().map(|s| s.to_string()).collect();
+        let rows = vec![r("a", 0), r("c", 0), r("b", 0)];
+        let keys = |v: Vec<Row>| v.into_iter().map(|r| r.key).collect::<Vec<_>>();
+        assert_eq!(keys(keep_order(rows, &old)), ["b", "a", "c"]);
+        // an expanded group inserts its new child right under the head, not at the bottom
+        let old: Vec<String> = ["b", "a", "c"].iter().map(|s| s.to_string()).collect();
+        let rows = vec![r("a", 0), r("a#2", 1), r("c", 0), r("b", 0), r("new", 0), r("new2", 0)];
+        assert_eq!(keys(keep_order(rows, &old)), ["b", "a", "a#2", "c", "new", "new2"]);
     }
 
     #[test]

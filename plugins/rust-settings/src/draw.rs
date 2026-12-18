@@ -222,18 +222,30 @@ pub(super) unsafe fn paint(hwnd: HWND) {
             }
             let Some(pg) = a.pages.get(a.page) else { return };
             let (cl, cr) = col(cw, a.dpi);
-            text(mem, title, &pg.title, RECT { left: cl + p(4), top: p(18), right: cr, bottom: p(70) }, t.fg, DT_LEFT);
+            let mut title_right = cr;
+            if a.page == APPS_PAGE && !GetDlgItem(hwnd, APP_SEARCH).is_null() {
+                let (box_r, ed) = search_rect(cw, a.dpi);
+                title_right = box_r.left - p(12);
+                shape(mem, box_r, t.card, rd(12));
+                text(mem, icon, "\u{E721}", RECT { right: box_r.left + p(36), ..box_r }, t.dim, DT_CENTER);
+                if ed.left - box_r.left > p(40) {
+                    let label = t!("Поиск", "Search", ja: "検索", pt: "Buscar", zh: "搜索", es: "Buscar", de: "Suche", fr: "Rechercher", tr: "Ara", tw: "搜尋", ko: "검색");
+                    text(mem, small, label, RECT { left: box_r.left + p(34), right: ed.left - p(3), ..box_r }, t.dim, DT_LEFT);
+                }
+                shape(mem, RECT { left: box_r.left + p(6), top: box_r.bottom - p(2), right: box_r.right - p(6), ..box_r }, t.accent, 0);
+            }
+            text(mem, title, &pg.title, RECT { left: cl + p(4), top: p(18), right: title_right, bottom: p(70) }, t.fg, DT_LEFT);
             // rows scroll under the title: nothing is drawn above their top edge
             let saved = SaveDC(mem);
             IntersectClipRect(mem, p(SIDE) + 1, p(ROWS_TOP - 8), cw, ch);
             let scroll = a.scroll.min(max_scroll(pg.rows.len(), ch * 96 / a.dpi.max(1)));
             let n = pg.rows.len();
             let is_head = |i: usize| matches!(pg.rows.get(i), Some(Row::Header(_)));
-            for (i, row) in pg.rows.iter().enumerate() {
+            for (i, row) in pg.rows.iter().enumerate().skip(((scroll - 8) / ROW_H).max(0) as usize) {
                 let y = p(ROWS_TOP + ROW_H * i as i32 - scroll);
                 let r = RECT { left: cl, top: y, right: cr, bottom: y + p(ROW_H) };
-                if r.bottom < 0 || r.top > ch {
-                    continue;
+                if r.top > ch {
+                    break;
                 }
                 if let Row::Header(s) = row {
                     text(mem, section, s, RECT { left: cl + p(16), top: r.bottom - p(30), right: cr, bottom: r.bottom - p(8) }, t.dim, DT_LEFT);

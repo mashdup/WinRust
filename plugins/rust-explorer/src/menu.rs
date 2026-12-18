@@ -52,6 +52,13 @@ pub unsafe fn item(m: HMENU, id: usize, glyph: &'static str, label: &str, checke
     insert(m, id, label, glyph, checked, false, std::ptr::null_mut());
 }
 
+/// An item with a picture of its own (a 32-bit bitmap, e.g. a program's icon) in the place of the glyph. The caller deletes the bitmap
+/// after `track`.
+pub unsafe fn item_icon(m: HMENU, id: usize, label: &str, bitmap: HBITMAP) {
+    insert(m, id, label, "", false, false, std::ptr::null_mut());
+    ITEMS.with_borrow_mut(|v| if let Some(e) = v.last_mut() { e.bitmap = bitmap; });
+}
+
 /// An item that is there but greyed out, as Windows shows Paste with nothing to paste (#438).
 pub unsafe fn item_off(m: HMENU, id: usize, glyph: &'static str, label: &str) {
     insert_as(m, id, label, glyph, false, false, std::ptr::null_mut(), true);

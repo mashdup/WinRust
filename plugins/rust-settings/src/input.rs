@@ -146,9 +146,15 @@ pub(super) unsafe fn refresh_page(hwnd: HWND) {
 pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
     unsafe {
         close_prompt(hwnd);
+        let search = GetDlgItem(hwnd, APP_SEARCH);
+        if !search.is_null() {
+            SetFocus(hwnd);
+            DestroyWindow(search);
+        }
         APP.with_borrow_mut(|a| {
             (a.pick, a.armed) = (None, None);
             (a.page, a.scroll, a.hover) = (i, 0, None);
+            a.app_query.clear();
             if i == APPS_PAGE {
                 a.apps = None; // read the programs again
             }
@@ -157,6 +163,7 @@ pub(super) unsafe fn goto(hwnd: HWND, i: usize) {
             }
         });
         match i {
+            APPS_PAGE => open_app_search(hwnd),
             NET_PAGE => {
                 wifi::scan();
                 hotspot::refresh(ping);

@@ -12,10 +12,11 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
     let (vol, muted) = VOL.get();
         let rs = rects(k);
         let (q, states, tiles) = tile_faces();
+        let vis = visible_tiles();
         let drawn = tiles_drawn();
-        let lifted = TILE_GRAB.get().filter(|&g| dragging(g)).map(|g| g.0 as usize);
+        let lifted = TILE_GRAB.get().filter(|&g| dragging(g) && vis.contains(&g.0)).map(|g| g.0 as usize);
         // the dragged tile last, so it passes over the others
-        let mut ids: Vec<usize> = (0..tiles.len()).filter(|&i| Some(i) != lifted).collect();
+        let mut ids: Vec<usize> = vis.into_iter().map(|i| i as usize).filter(|&i| Some(i) != lifted).collect();
         ids.extend(lifted);
         for i in ids {
             let (glyph, label, sub) = &tiles[i];
@@ -59,8 +60,9 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
         }
         // sliders sit together on one card
         let n = sliders();
-        panel(dc, r(16, SL_TOP - 4, w - 16, SL_TOP + 4 + 44 * n + OUTPUT_H), card, edge(card), sc(24));
-        let mut y = SL_TOP;
+        let sl = sl_top();
+        panel(dc, r(16, sl - 4, w - 16, sl + 4 + 44 * n + OUTPUT_H), card, edge(card), sc(24));
+        let mut y = sl;
         let b = BRIGHT.get();
         if b >= 0 {
             SelectObject(dc, f_glyph);

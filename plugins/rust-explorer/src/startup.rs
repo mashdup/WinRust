@@ -121,7 +121,7 @@ pub(super) fn shell_select(h: isize, p: PathBuf) {
     select_row(&name.to_string_lossy());
     unsafe {
         if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
-        SetForegroundWindow(h);
+        winrust_common::fg::force(h); // a plain SetForegroundWindow is refused when the asking app is not in front (#272)
     }
 }
 

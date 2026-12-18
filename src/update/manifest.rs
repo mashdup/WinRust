@@ -53,6 +53,11 @@ pub(crate) fn version_action(new_v: &[u64], recorded: Option<&[u64]>, running_ow
     VersionAction::Proceed
 }
 
+/// `version.txt` names an older release than the installer that has just put itself in place.
+pub(crate) fn marker_outdated(recorded: &str, own: &str) -> bool {
+    ver(recorded.trim()).zip(ver(own)).is_some_and(|(recorded, own)| own > recorded)
+}
+
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     hex(&Sha256::digest(data))
 }
@@ -136,6 +141,14 @@ mod tests {
         assert!(ver("v0.5.4") == ver("v0.5.4"));
         assert_eq!(ver("0.5.4"), None);
         assert_eq!(ver("v1.x"), None);
+    }
+
+    #[test]
+    fn a_hand_run_newer_installer_outdates_the_marker() {
+        assert!(marker_outdated("v0.8.4\n", "v0.8.5"));
+        assert!(!marker_outdated("v0.8.5", "v0.8.5"));
+        assert!(!marker_outdated("v0.8.6", "v0.8.5"));
+        assert!(!marker_outdated("", "v0.8.5"));
     }
 
     #[test]

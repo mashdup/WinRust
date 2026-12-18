@@ -173,7 +173,7 @@ struct App {
     hover: Option<usize>, // the clickable row under the pointer
     prompt: Option<Prompt>, // the bottom bar asks for a Wi-Fi password or a hidden network's name
     edit: isize,            // its text field (HWND), 0 when no prompt
-    brush: isize,           // the field's background brush
+    app_query: String,      // lowercase search text on the Apps page
     msg: Option<String>,    // a Wi-Fi status shown in the bottom bar
     connecting: Option<(String, String, bool)>, // (SSID, profile, profile made just now): waiting for the result
     ticks: u32,             // network refreshes since start: every 8th also scans
@@ -311,6 +311,7 @@ const WM_NOTE: u32 = 0x8000 + 3; // WM_APP + 3: lParam is a Box<String> for the 
 const WM_REFRESH: u32 = 0x8000 + 4; // WM_APP + 4: a thread finished, read the page again
 
 const WM_EDIT_KEY: u32 = 0x8000 + 2; // WM_APP + 2: Enter or Esc in the prompt's field (wParam = the key)
+const APP_SEARCH: i32 = 101;
 const EM_LIMITTEXT: u32 = 0xC5;
 const EM_SETSEL: u32 = 0xB1;
 const EM_SETMARGINS: u32 = 0xD3;
@@ -332,25 +333,29 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_SIZE | WM_SETTINGCHANGE => {
                 clamp_scroll(hwnd, 0);
                 let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
-                if ed != 0 {
+                let search = GetDlgItem(hwnd, APP_SEARCH);
+                if ed != 0 || !search.is_null() {
                     let mut rc: RECT = std::mem::zeroed();
                     GetClientRect(hwnd, &mut rc);
-                    let (_, e) = bar(rc.right, rc.bottom, dpi);
-                    MoveWindow(ed as HWND, e.left, e.top, e.right - e.left, e.bottom - e.top, 1);
+                    let (field, e) = if ed != 0 { (ed as HWND, bar(rc.right, rc.bottom, dpi).1) } else { (search, search_rect(rc.right, dpi).1) };
+                    MoveWindow(field, e.left, e.top, e.right - e.left, e.bottom - e.top, 1);
                 }
                 InvalidateRect(hwnd, null(), 0); // a changed theme repaints in it
+                0
+            }
+            WM_COMMAND if wp & 0xffff == APP_SEARCH as usize && wp >> 16 == EN_CHANGE as usize && lp != 0 && GetDlgItem(hwnd, APP_SEARCH) == lp as HWND => {
+                let text = edit_text(lp);
+                APP.with_borrow_mut(|a| filter_apps(a, &text));
+                refresh_page(hwnd);
                 0
             }
             WM_CTLCOLOREDIT => {
                 let t = theme();
                 SetTextColor(wp as HDC, t.fg);
-                SetBkColor(wp as HDC, t.bg);
-                let b = CreateSolidBrush(t.bg);
-                let old = APP.with_borrow_mut(|a| std::mem::replace(&mut a.brush, b as isize));
-                if old != 0 {
-                    DeleteObject(old as _);
-                }
-                b as LRESULT
+                let bg = if GetDlgCtrlID(lp as HWND) == APP_SEARCH { t.card } else { t.bg };
+                SetBkColor(wp as HDC, bg);
+                SetDCBrushColor(wp as HDC, bg);
+                GetStockObject(DC_BRUSH) as LRESULT
             }
             WM_EDIT_KEY => {
                 if wp == VK_RETURN as usize {
@@ -538,6 +543,47 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn program(name: &str, date: &str) -> ext::App {
+        ext::App {
+            name: name.into(), search_name: name.to_lowercase(), date: date.into(),
+            uninstall: format!("remove {name}"), version: String::new(), kb: 0, icon: None,
+        }
+    }
+
+    #[test]
+    fn app_search_keeps_actions_with_their_names_and_resets_confirmation() {
+        let apps = [program("Alpha Éditeur", "20240101"), program("Beta", ""), program("Éditeur Pro", "20250101")];
+        let mut a = App { scroll: 120, armed: Some("Beta".into()), hover: Some(2), ..App::default() };
+        filter_apps(&mut a, "  ÉDIT  ");
+        assert_eq!((a.scroll, a.armed, a.hover), (0, None, None));
+        for (by_date, first) in [(false, "Alpha Éditeur"), (true, "Éditeur Pro")] {
+            let rows = apps_rows(&apps, &a.app_query, by_date);
+            assert_eq!(rows.len(), 5);
+            assert!(matches!(&rows[0], Row::Header(s) if s.contains("2 / 3")));
+            assert!(matches!(&rows[3], Row::Item(name, _, Cmd::Uninstall(cmd, _)) if name == first && cmd == &format!("remove {first}")));
+        }
+    }
+
+    #[test]
+    fn search_includes_late_entries_and_no_match_is_inert() {
+        let apps: Vec<_> = (0..501).map(|i| program(&format!("Tool {i:03}"), "")).collect();
+        assert_eq!(apps_rows(&apps, "", false).len(), 504);
+        assert!(matches!(&apps_rows(&apps, "500", false)[3], Row::Item(name, _, _) if name == "Tool 500"));
+        assert!(matches!(&apps_rows(&apps, "missing", false)[..], [Row::Header(_), Row::Item(_, _, Cmd::DefaultApps), Row::Item(_, _, Cmd::AppsSort), Row::Info(_, _)]));
+    }
+
+    #[test]
+    fn search_stays_in_the_title_area_at_different_scales() {
+        for dpi in [96, 120, 144, 192] {
+            for width in [560, 720, 940, 1600] {
+                let cw = width * dpi / 96;
+                let (r, e) = search_rect(cw, dpi);
+                assert!(r.left > col(cw, dpi).0 && r.right <= cw && r.bottom < (ROWS_TOP - 8) * dpi / 96);
+                assert!(r.left < e.left && e.left < e.right && e.right < r.right && r.top < e.top && e.bottom < r.bottom);
+            }
+        }
+    }
 
     #[test]
     fn toggle_state_follows_value_and_default() {

@@ -1,7 +1,8 @@
 //! topbar: a bar on every other monitor (#124), like Windows 11's: Start, the same pins and windows, the clock, and the
 //! tray icons chosen for that monitor (#305). The system group stays on the primary one.
-//! shortcut: always horizontal (a side bar or the dock is a plain strip here), the primary monitor's scale, no tooltips,
-//! previews or app menus; a button with several windows steps through them.
+//! shortcut: always horizontal (a side bar or the dock is a plain strip here), the primary monitor's scale, no tooltips
+//! or previews; a button with several windows steps through them. A right click opens the same menus as on the primary
+//! bar (app menu, the bar menu, Start, the clock), over this bar at the click.
 use super::*;
 use super::workarea::{bar_rect, work};
 use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HMONITOR, MONITORINFOEXW};
@@ -560,6 +561,49 @@ unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
     }
 }
 
+/// Screen x of the middle of button `i` on this bar, when the bar shows it.
+unsafe fn button_cx(hwnd: HWND, i: i32) -> Option<i32> {
+    let (mut r, mut b): (RECT, RECT) = (zeroed(), zeroed());
+    if GetClientRect(hwnd, &mut r) == 0 || GetWindowRect(hwnd, &mut b) == 0 {
+        return None;
+    }
+    let list = shown(hwnd);
+    let slot = list.iter().position(|&x| x as i32 == i)?;
+    let (sx, sw) = *slots(r.right, &list, icons(hwnd).len()).get(slot)?;
+    Some(b.left + sx + sw / 2)
+}
+
+/// Right click on this bar: the primary bar's menus, opened over this bar at the click.
+unsafe fn right_click(hwnd: HWND, x: i32) {
+    let h = hit(hwnd, x);
+    let mut b: RECT = zeroed();
+    GetWindowRect(hwnd, &mut b);
+    let top = at_top();
+    match h {
+        NONE => {
+            let cx = b.left + x;
+            fly::context_menu(cx);
+            fly::move_menu(cx, b, top);
+        }
+        CHEV => choose(hwnd),
+        CLOCK => {
+            let cx = b.right - clock_w() / 2;
+            clock_menu(cx);
+            fly::move_menu(cx, b, top);
+        }
+        0 => {
+            let cx = button_cx(hwnd, 0).unwrap_or(b.left + x);
+            start_menu(cx);
+            fly::move_menu(cx, b, top);
+        }
+        i if i > 0 => {
+            let cx = button_cx(hwnd, i).unwrap_or(b.left + x);
+            app_menu_on(hwnd, i, Some((cx, b, top)));
+        }
+        _ => {} // a tray icon: its own menu comes from the icon itself on WM_RBUTTONUP
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let x = (lp & 0xffff) as i16 as i32;
     match msg {
@@ -592,6 +636,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             press_button(hwnd, hit(hwnd, x), msg);
+            InvalidateRect(hwnd, null(), 0);
+        }
+        WM_RBUTTONDOWN => {
+            right_click(hwnd, x);
             InvalidateRect(hwnd, null(), 0);
         }
         _ => return DefWindowProcW(hwnd, msg, wp, lp),

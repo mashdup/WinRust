@@ -17,6 +17,9 @@ const _: () = {
     assert!(fit::dock_width(1920, 1152, None, 720, 240) == 1152);
     assert!(fit::centered_x(1920, 800) == 560);
     assert!(fit::fitted_width(220, 100, 240) == 220);
+    assert!(fit::dock_cell(5, 400, 52, 16) == 52);
+    assert!(fit::dock_cell(10, 400, 52, 16) == 40);
+    assert!(fit::dock_cell(40, 400, 52, 16) == 16);
 };
 
 #[test]
@@ -68,4 +71,14 @@ fn fitted_width_stays_on_screen_and_respects_a_minimum_when_possible() {
     assert_eq!(fit::fitted_width(1920, 100, 240), 240);
     assert_eq!(fit::fitted_width(1920, 2400, 240), 1920);
     assert_eq!(fit::fitted_width(220, 100, 240), 220);
+}
+
+#[test]
+fn dock_cell_shrinks_when_apps_exceed_available_room() {
+    assert_eq!(fit::dock_cell(0, 400, 52, 16), 52);
+    assert_eq!(fit::dock_cell(5, 400, 52, 16), 52);
+    assert_eq!(fit::dock_cell(10, 400, 52, 16), 40);
+    assert_eq!(fit::dock_cell(20, 400, 52, 16), 20);
+    assert_eq!(fit::dock_cell(40, 400, 52, 16), 16);
+    assert_eq!(fit::dock_cell(5, 0, 52, 16), 16);
 }

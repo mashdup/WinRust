@@ -3046,8 +3046,10 @@ name = "topbar"
 version = "0.1.0"
 dependencies = [
  "embed-resource",
+ "image-webp",
  "rust-glass",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "winrust-common",
 ]

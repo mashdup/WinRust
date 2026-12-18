@@ -80,6 +80,9 @@ pub struct Ui {
     pub th: Theme,
     pub rows: Vec<Row>,
     pub sel: Option<String>,
+    /// Row order held while the pointer is over the list or a row is selected (see `keep_order`).
+    pub hold: Option<Vec<String>>,
+    pub hover_list: bool,
     pub expanded: HashSet<String>,
     pub sorts: HashMap<Page, (usize, bool)>,
     pub search: String,
@@ -550,6 +553,7 @@ impl App {
     pub fn on_mouse_move(&self, hwnd: HWND, x: i32, y: i32) {
         let mut ui = self.ui.borrow_mut();
         ui.mouse = (x, y);
+        ui.hover_list = !ui.run && ui.has_table() && ui.lay.as_ref().is_some_and(|l| l.rows_area.contains(x, y));
         // тянем границу колонки: ширина = начальная + сдвиг мыши
         if let Some((i, x0, w0)) = ui.col_drag
             && let Some(lay) = ui.lay.clone() {
@@ -635,6 +639,7 @@ impl App {
     pub fn on_mouse_leave(&self) {
         let mut ui = self.ui.borrow_mut();
         ui.hit = Hit::None;
+        ui.hover_list = false;
         ui.tip = None;
         drop(ui);
         self.invalidate();
@@ -677,6 +682,9 @@ impl App {
                     let ns = if cur.0 == i { (i, !cur.1) } else { (i, numeric) };
                     let p = ui.page;
                     ui.sorts.insert(p, ns);
+                    // an explicit sort click must apply at once, even though the pointer is in the header
+                    ui.hold = None;
+                    ui.rows.clear();
                 }
                 self.rebuild();
             }
@@ -718,7 +726,15 @@ impl App {
                 }
             }
             Hit::Setting(i) => self.on_setting(i, x),
-            Hit::None => {}
+            Hit::None => {
+                // clicking an empty spot in the list drops the selection and lets the auto-sort resume
+                let mut ui = self.ui.borrow_mut();
+                let in_rows = ui.lay.as_ref().is_some_and(|l| l.rows_area.contains(x, y));
+                if in_rows {
+                    ui.sel = None;
+                    ui.hold = None;
+                }
+            }
         }
         self.invalidate();
     }
@@ -820,6 +836,11 @@ impl App {
                 None
             }
             VK_F5 => {
+                {
+                    let mut ui = self.ui.borrow_mut();
+                    ui.hold = None;
+                    ui.rows.clear();
+                }
                 self.tick();
                 None
             }
@@ -855,6 +876,7 @@ impl App {
             ui.sel = None;
             ui.search.clear();
             ui.rows.clear();
+            ui.hold = None;
             ui.tip = None;
         }
         self.search.set_text("");
@@ -876,10 +898,19 @@ impl App {
         if !ui.has_table() {
             return;
         }
-        let rows = {
+        let mut rows = {
             let ctx = BuildCtx { page: ui.page, search: &ui.search, expanded: &ui.expanded, sort: ui.sort_of(ui.page) };
             build_rows(&d, &ctx)
         };
+        // While the pointer is over the list or a row is selected the order stays put; the numbers keep
+        // refreshing in place, so a process cannot move away right as it is clicked.
+        if ui.hover_list || ui.sel.is_some() {
+            let prev = ui.hold.take().unwrap_or_else(|| ui.rows.iter().map(|r| r.key.clone()).collect());
+            rows = keep_order(rows, &prev);
+            ui.hold = Some(rows.iter().map(|r| r.key.clone()).collect());
+        } else {
+            ui.hold = None;
+        }
         if let Some(k) = ui.sel.clone()
             && !rows.iter().any(|r| r.key == k) {
                 ui.sel = None;
@@ -959,6 +990,8 @@ impl App {
             let mut ui = self.ui.borrow_mut();
             ui.search = t;
             ui.scroll = 0.0;
+            ui.hold = None;
+            ui.rows.clear();
         }
         self.rebuild();
         self.invalidate();

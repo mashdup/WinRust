@@ -139,6 +139,21 @@ pub fn catalog() -> Option<Vec<Entry>> {
     fetch(&format!("{STORE}index.txt")).map(|t| parse_index(&t))
 }
 
+/// The mod files in `folder` the catalog `known` does not list (added by hand, #808), as store rows named after the file.
+pub fn local_in(folder: &std::path::Path, known: &[Entry]) -> Vec<Entry> {
+    let mut v: Vec<Entry> = std::fs::read_dir(folder).into_iter().flatten().flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|f| safe_file(f) && !known.iter().any(|k| k.file == *f))
+        .map(|f| Entry { name: f.rsplit_once('.').map_or(f.clone(), |(n, _)| n.to_string()), desc: crate::t!("Локальный мод", "Local mod").to_string(), author: String::new(), file: f })
+        .collect();
+    v.sort_by(|a, b| a.file.cmp(&b.file));
+    v
+}
+
+pub fn local(known: &[Entry]) -> Vec<Entry> {
+    dir().map(|d| local_in(&d, known)).unwrap_or_default()
+}
+
 pub fn installed(file: &str) -> bool {
     safe_file(file) && dir().is_some_and(|d| d.join(file).is_file())
 }
@@ -199,6 +214,19 @@ mod tests {
         for f in files.iter().filter(|f| f.ends_with(".txt")) {
             assert!(!parse(&std::fs::read_to_string(d.join(f)).unwrap()).is_empty(), "{f} has no hotkey / command / startup line");
         }
+    }
+
+    #[test]
+    fn a_mod_added_by_hand_gets_a_row() {
+        let d = std::env::temp_dir().join(format!("winrust-local-mods-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for f in ["mine.txt", "listed.rhai", "notes.md", "bad name.txt"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let known = [Entry { file: "listed.rhai".into(), ..Default::default() }];
+        let rows = local_in(&d, &known);
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(rows.iter().map(|e| (e.file.as_str(), e.name.as_str())).collect::<Vec<_>>(), [("mine.txt", "mine")]);
     }
 
     #[test]

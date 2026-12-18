@@ -11,6 +11,7 @@ use std::{
     time::Instant,
 };
 use winrust_common::{t, tf};
+use super::undo::UndoAction;
 
 pub struct Progress {
     pub what: String, // "Copying", "Packing x.zip"...
@@ -62,8 +63,20 @@ pub fn cancel() {
     }
 }
 
-/// Runs `f` on a worker thread; its error (or None) is posted to `h` as WM_JOB (wp = Box<Option<String>>).
-fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<(), String> + Send + 'static) -> bool {
+/// What a job posts back to the window as WM_JOB: the error (if any), an undo record for a finished file
+/// operation, and whether a failed job already changed the disk (so older undo entries must be blocked).
+pub(super) struct JobDone { pub err: Option<String>, pub undo: Option<UndoAction>, pub invalidate_undo: bool }
+
+pub(super) enum JobProduct { Undo(UndoAction), Invalidate, None }
+
+struct JobError { message: String, invalidate_undo: bool }
+
+impl From<String> for JobError {
+    fn from(message: String) -> Self { Self { message, invalidate_undo: false } }
+}
+
+/// Runs `f` on a worker thread; its error and undo record are posted to `h` as WM_JOB (wp = Box<JobDone>).
+fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<JobProduct, JobError> + Send + 'static) -> bool {
     if RUNNING.swap(true, Relaxed) {
         return false;
     }
@@ -85,8 +98,19 @@ fn spawn(h: isize, what: String, f: impl FnOnce(&Progress) -> Result<(), String>
         *JOB.lock().unwrap() = None;
         RUNNING.store(false, Relaxed);
         let _ = ticker.join();
-        let msg = Box::new(r.err());
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as _, super::WM_JOB, Box::into_raw(msg) as usize, 0) };
+        let (err, undo, invalidate_undo) = match r {
+            Ok(JobProduct::Undo(undo)) => (None, Some(undo), false),
+            Ok(JobProduct::Invalidate) => (None, None, true),
+            Ok(JobProduct::None) => (None, None, false),
+            Err(e) => (Some(e.message), None, e.invalidate_undo),
+        };
+        let msg = Box::new(JobDone { err, undo, invalidate_undo });
+        let raw = Box::into_raw(msg);
+        unsafe {
+            if windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(h as _, super::WM_JOB, raw as usize, 0) == 0 {
+                drop(Box::from_raw(raw)); // the window is gone: reclaim the payload instead of leaking it
+            }
+        }
     });
     true
 }
@@ -136,9 +160,20 @@ pub fn can_fast_copy(from: &[PathBuf], to: &Path) -> bool {
     to.is_dir() && to.has_root() && !from.is_empty() && from.iter().all(|p| p.has_root() && fs::symlink_metadata(p).is_ok() && !to.starts_with(p))
 }
 
-/// Some source's name is already taken in `to` (its own folder included).
+/// `p` is the very item sitting at `dst` (same folder, maybe spelled differently: clipboard and address bar can differ).
+fn is_itself(p: &Path, dst: &Path) -> bool {
+    fs::canonicalize(p).ok().zip(fs::canonicalize(dst).ok()).is_some_and(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+}
+
+/// Some source's name is already taken in `to` by another item. Copying a file into the folder it sits in is no clash:
+/// our copier gives the new file " (2)" (Explorer's " - Copy"), while the shell refuses with "source and destination names
+/// are the same". A file from elsewhere with a taken name still goes to the shell, which asks what to do (#433).
 pub fn clashes(from: &[PathBuf], to: &Path) -> bool {
-    from.iter().any(|p| p.file_name().is_some_and(|n| fs::symlink_metadata(to.join(n)).is_ok()))
+    from.iter().any(|p| {
+        let Some(name) = p.file_name() else { return false };
+        let dst = to.join(name);
+        fs::symlink_metadata(&dst).is_ok() && !is_itself(p, &dst)
+    })
 }
 
 /// The destination accepts new files without elevation (otherwise the shell copy asks for it).
@@ -232,14 +267,21 @@ fn copy_file(src: &Path, dst: &Path, size: u64, p: &Progress) -> std::io::Result
 /// only when every file arrived.
 pub fn copy(h: isize, from: Vec<PathBuf>, to: PathBuf, then_delete: bool) -> bool {
     let what = if then_delete { t!("Перемещение", "Moving", ja: "移動中", pt: "Movendo", zh: "正在移动", es: "Moviendo", de: "Verschieben", fr: "Déplacement", tr: "Taşınıyor", tw: "正在移動") } else { t!("Копирование", "Copying", ja: "コピー中", pt: "Copiando", zh: "正在复制", es: "Copiando", de: "Kopieren", fr: "Copie", tr: "Kopyalanıyor", tw: "正在複製") }.to_string();
-    spawn(h, what, move |p| copy_now(&from, &to, then_delete, p))
+    spawn(h, what, move |p| {
+        let pairs = copy_now(&from, &to, then_delete, p).map_err(|(message, invalidate_undo)| JobError { message, invalidate_undo })?;
+        Ok(JobProduct::Undo(if then_delete { UndoAction::Move(pairs) } else { UndoAction::Copy(pairs.into_iter().map(|(_, dst)| dst).collect()) }))
+    })
 }
 
-fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Result<(), String> {
+fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Result<Vec<(PathBuf, PathBuf)>, (String, bool)> {
+    let mutated = AtomicBool::new(false);
+    let result = (|| -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let mut entries = vec![];
+    let mut tops = Vec::new();
     for src in from {
         let name = src.file_name().ok_or_else(|| format!("{}: no name", src.display()))?.to_string_lossy().into_owned();
         let top = free_name(to, &name, src.is_dir());
+        tops.push((src.clone(), top.clone()));
         walk(src, PathBuf::from(top.file_name().unwrap()), &mut entries).map_err(|e| format!("{}: {e}", src.display()))?;
     }
     p.total_files.store(entries.iter().filter(|e| e.2.is_some()).count() as u64, Relaxed);
@@ -247,6 +289,7 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
     for (_, rel, size) in &entries {
         if size.is_none() {
             fs::create_dir_all(to.join(rel)).map_err(|e| format!("{}: {e}", to.join(rel).display()))?;
+            mutated.store(true, Relaxed);
         }
     }
     let mut files: Vec<&Entry> = entries.iter().filter(|e| e.2.is_some()).collect();
@@ -260,8 +303,14 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
                 while let Some(e) = files.get(next.fetch_add(1, Relaxed) as usize) {
                     let dst = to.join(&e.1);
                     match copy_file(&e.0, &dst, e.2.unwrap(), p) {
-                        Ok(()) => _ = p.files.fetch_add(1, Relaxed),
-                        Err(err) => errors.lock().unwrap().push(format!("{}: {err}", e.0.display())),
+                        Ok(()) => {
+                            mutated.store(true, Relaxed);
+                            _ = p.files.fetch_add(1, Relaxed);
+                        }
+                        Err(err) => {
+                            if fs::symlink_metadata(&dst).is_ok() { mutated.store(true, Relaxed); } // a partial file may remain
+                            errors.lock().unwrap().push(format!("{}: {err}", e.0.display()));
+                        }
                     }
                 }
             });
@@ -282,7 +331,9 @@ fn copy_now(from: &[PathBuf], to: &Path, then_delete: bool, p: &Progress) -> Res
             r.map_err(|e| tf!("Скопировано, но не удалось удалить {}: {}", "Copied, but {} could not be removed: {}", ja: "コピーしましたが、{} を削除できませんでした: {}", pt: "Copiado, mas não foi possível remover {}: {}", zh: "已复制，但无法删除 {}：{}", es: "Copiado, pero no se pudo eliminar {}: {}", de: "Kopiert, aber {} konnte nicht entfernt werden: {}", fr: "Copié, mais impossible de supprimer {} : {}", tr: "Kopyalandı, ancak {} kaldırılamadı: {}", tw: "已複製，但無法刪除 {}：{}", src.display(), e))?;
         }
     }
-    Ok(())
+    Ok(tops)
+    })();
+    result.map_err(|message| (message, mutated.load(Relaxed)))
 }
 
 // ---------- ZIP / 7z ----------
@@ -292,7 +343,11 @@ const PAR_MAX: u64 = 64 << 20;
 
 pub fn zip(h: isize, from: Vec<PathBuf>, dest: PathBuf) -> bool {
     let what = tf!("Упаковка {}", "Packing {}", ja: "{} を圧縮中", pt: "Compactando {}", zh: "正在压缩 {}", es: "Comprimiendo {}", de: "{} wird gepackt", fr: "Création de l’archive {}", tr: "{} paketleniyor", tw: "正在壓縮 {}", dest.file_name().unwrap_or_default().to_string_lossy());
-    spawn(h, what, move |p| zip_now(&from, &dest, p).inspect_err(|_| _ = fs::remove_file(&dest)).or_else(|e| if p.cancelled() { Ok(()) } else { Err(e) }))
+    spawn(h, what, move |p| {
+        let r = zip_now(&from, &dest, p).inspect_err(|_| _ = fs::remove_file(&dest));
+        if p.cancelled() { return Ok(JobProduct::None); }
+        r.map(|_| JobProduct::Invalidate).map_err(Into::into)
+    })
 }
 
 /// Archive name of an entry: forward slashes, as ZIP wants.
@@ -373,12 +428,12 @@ pub fn extract(h: isize, archives: Vec<PathBuf>, dir: PathBuf) -> bool {
             let r = extract_with(a, &out, p);
             if r.is_err() && p.cancelled() {
                 let _ = fs::remove_dir_all(&out); // the folder is the one just made for this archive
-                return Ok(());
+                return Ok(JobProduct::None);
             }
             r.map_err(|e| format!("{}: {e}", a.display()))?;
             p.files.fetch_add(1, Relaxed);
         }
-        Ok(())
+        Ok(JobProduct::Invalidate)
     })
 }
 
@@ -438,8 +493,22 @@ mod tests {
         assert!(!clashes(&[src.join("b.txt")], &dst));
         fs::create_dir(dst.join("sub")).unwrap();
         assert!(clashes(&[src.join("sub")], &dst), "a folder of the same name");
-        assert!(clashes(&[src.join("b.txt")], &src), "a paste into the folder it came from");
+        assert!(!clashes(&[src.join("b.txt"), src.join("sub")], &src), "a paste into the folder it came from is not a clash");
+        assert!(clashes(&[dst.join("A.TXT")], &src), "another folder's file of the same name is");
         let _ = (fs::remove_dir_all(&src), fs::remove_dir_all(&dst));
+    }
+
+    #[test]
+    fn a_copy_in_its_own_folder_gets_a_free_name() {
+        let d = tmp("in-place");
+        fs::write(d.join("a.txt"), "x").unwrap();
+        fs::write(d.join("b.txt"), "y").unwrap();
+        let from = vec![d.join("a.txt"), d.join("b.txt")];
+        assert!(!clashes(&from, &d));
+        copy_now(&from, &d, false, &Progress::new(String::new())).unwrap();
+        assert_eq!((fs::read_to_string(d.join("a.txt")).unwrap(), fs::read_to_string(d.join("b.txt")).unwrap()), ("x".into(), "y".into()));
+        assert_eq!((fs::read_to_string(d.join("a (2).txt")).unwrap(), fs::read_to_string(d.join("b (2).txt")).unwrap()), ("x".into(), "y".into()));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -469,7 +538,8 @@ mod tests {
         fs::create_dir_all(d.join("elsewhere")).unwrap();
         let ok = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(d.join("src").join("a").join("link")).arg(d.join("elsewhere")).output().unwrap().status.success();
         assert!(ok, "mklink /J");
-        assert!(copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(String::new())).is_err());
+        let failed = copy_now(&[d.join("src")], &d.join("dst"), true, &Progress::new(String::new())).unwrap_err();
+        assert!(failed.1, "a partial copy must invalidate older undo entries");
         assert!(d.join("src/one.txt").is_file() && d.join("dst/src/one.txt").is_file());
         let _ = fs::remove_dir(d.join("src/a/link"));
         let _ = fs::remove_dir_all(&d);
@@ -619,7 +689,7 @@ mod tests {
             fs::create_dir_all(&dst_old).unwrap();
             fs::create_dir_all(&dst_new).unwrap();
             let t = Instant::now();
-            super::super::sh::fileop(std::ptr::null_mut(), super::super::sh::Op::Copy, std::slice::from_ref(src), &dst_old).unwrap();
+            assert!(matches!(super::super::sh::fileop(std::ptr::null_mut(), super::super::sh::Op::Copy, std::slice::from_ref(src), &dst_old), super::super::sh::Outcome::Done));
             let old = t.elapsed();
             let t = Instant::now();
             copy_now(std::slice::from_ref(src), &dst_new, false, &Progress::new(String::new())).unwrap();
