@@ -879,7 +879,13 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         let (w, h) = (sc(w), sc(h));
         let sw = GetSystemMetrics(SM_CXSCREEN);
         let x = if vert() { side_x(w) } else { match k {
-            Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 },
+            Kind::Start => {
+                let dock_start_cx = crate::mac_dock().then(|| {
+                    let (bx, _) = crate::bar_x_w();
+                    bx + crate::mac::pad() + crate::mac::cell() / 2
+                });
+                start_panel_x(sw, w, dock_start_cx, i18n::style::start_left() || i18n::style::align_left(), sc(8))
+            }
             Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
             // the macOS dock: panels line up with its right end, not the screen's
             _ if crate::mac_dock() => { let (bx, bw) = crate::bar_x_w(); (bx + bw - w).min(sw - w - sc(8)).max(sc(8)) }
@@ -1748,6 +1754,17 @@ impl QuickState {
     }
 }
 
+/// Horizontal position of the Start panel. The Oxid dock is centered, so its Start button has its own
+/// screen position; the ordinary bar keeps its left/center setting.
+fn start_panel_x(screen_w: i32, panel_w: i32, dock_start_cx: Option<i32>, left: bool, margin: i32) -> i32 {
+    let x = match dock_start_cx {
+        Some(cx) => cx - panel_w / 2,
+        None if left => margin,
+        None => (screen_w - panel_w) / 2,
+    };
+    x.min(screen_w - panel_w - margin).max(margin)
+}
+
 /// Corner radius of a panel of glass: menus are tighter, like a Mac's.
 fn glass_radius(k: Kind) -> i32 {
     match k {
@@ -2353,5 +2370,26 @@ mod tile_tests {
         assert_eq!(visible_order(reordered, none), vec![8, 3, 4, 5, 7]);
         assert_eq!(visible_order(reordered, TileCaps { wifi: true, bluetooth: false, airplane: true, hotspot: true }), vec![0, 2, 8, 3, 4, 5, 6, 7]);
         assert_eq!(tile_rows_for(9), 3);
+    }
+}
+
+#[cfg(test)]
+mod start_panel_position_tests {
+    use super::start_panel_x;
+
+    #[test]
+    fn oxid_start_opens_over_its_dock_button() {
+        // 2560 screen, 500-wide Start panel, dock Start button centered at x=744
+        assert_eq!(start_panel_x(2560, 500, Some(744), true, 8), 494);
+        // the old start-left setting must not pull the Oxid panel to the desktop edge
+        assert_ne!(start_panel_x(2560, 500, Some(744), true, 8), 8);
+    }
+
+    #[test]
+    fn start_panel_stays_on_screen_and_keeps_ordinary_bar_modes() {
+        assert_eq!(start_panel_x(2560, 500, Some(100), true, 8), 8);
+        assert_eq!(start_panel_x(2560, 500, Some(2500), true, 8), 2052);
+        assert_eq!(start_panel_x(2560, 500, None, true, 8), 8);
+        assert_eq!(start_panel_x(2560, 500, None, false, 8), 1030);
     }
 }

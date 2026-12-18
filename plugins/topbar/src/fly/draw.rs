@@ -48,7 +48,9 @@ pub(super) unsafe fn paint(hw: HWND, k: Kind) {
     let _frame = style().glass().then(|| crate::liquid::frame(dc, bits, cr.right, cr.bottom));
     let _pb = crate::liquid::Span::new("  p-base");
     if style().glass() {
-        crate::liquid::base(hw, bits, cr.right, cr.bottom, glass_radius(k), crate::liquid::Mat::Panel, false);
+        // Start shares the dock's clearer, refractive glass; menus and utility panels stay thick for readability.
+        let mat = if k == Kind::Start { crate::liquid::Mat::Bar } else { crate::liquid::Mat::Panel };
+        crate::liquid::base(hw, bits, cr.right, cr.bottom, glass_radius(k), mat, false);
     } else {
         fill(dc, cr, if style().light() { mix(pal().bg, pal().dim, 0.3) } else { mix(pal().bg, pal().text, 0.12) }, sc(16));
         fill(dc, inset(cr, 1), pal().bg, sc(16));
