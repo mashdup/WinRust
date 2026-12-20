@@ -52,7 +52,6 @@ members = [
     "common",
     "ReShell",
     "plugins/topbar",
-    "plugins/agent",
     "plugins/rtaskmgr-win32",
     "plugins/rs-du",
     "plugins/rust-explorer",
